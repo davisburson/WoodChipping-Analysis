@@ -405,11 +405,17 @@ build_combos <- function(pathways) {
 # A fast upstream step runs proportionally fewer hours, so its remaining
 # life is scaled down before taking the minimum across steps.
 #
-# chain_kg_per_hr backs the chain_preserving_first strategy: kg produced per
-# hour of the shared "chain" pool consumed (see CHAIN_TOOL_IDS). P1a/P1b's
-# plain bucking is far more chain-efficient than P2's disc-bucking or P3/P4's
-# slabbing, and combos with no chainsaw step (P5) rank above all of them
-# since they don't touch the chain pool at all.
+# chain_kg_per_hr backs the chain_preserving_first and chain_preserving_
+# labour_first strategies: kg produced per hour of the shared "chain" pool
+# consumed (see CHAIN_TOOL_IDS). P1a/P1b's plain bucking is far more
+# chain-efficient than P2's disc-bucking or P3/P4's slabbing, and combos
+# with no chainsaw step (P5) rank above all of them since they don't touch
+# the chain pool at all. chain_kg_per_hr only depends on the chainsaw step,
+# so every combo in a pathway that shares a chainsaw type ties on it --
+# chain_preserving_first breaks that tie by whatever order combos happen to
+# appear in (arbitrary; can skip a much cheaper downstream tool choice like
+# the woodsplitter purely by chance), while chain_preserving_labour_first
+# breaks it deliberately by total_hr_per_tonne instead.
 
 rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strategy) {
   combo_scores <- combos %>%
@@ -476,10 +482,11 @@ rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strat
     return(viable %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne, -chain_kg_per_hr))
 
   ranked <- switch(strategy,
-                   throughput_first       = viable %>% arrange(desc(fleet_bottleneck_kg_hr)),
-                   longevity_first        = viable %>% arrange(desc(min_remaining_life)),
-                   labour_hours_first     = viable %>% arrange(total_hr_per_tonne),
-                   chain_preserving_first = viable %>% arrange(desc(chain_kg_per_hr)),
+                   throughput_first              = viable %>% arrange(desc(fleet_bottleneck_kg_hr)),
+                   longevity_first               = viable %>% arrange(desc(min_remaining_life)),
+                   labour_hours_first            = viable %>% arrange(total_hr_per_tonne),
+                   chain_preserving_first        = viable %>% arrange(desc(chain_kg_per_hr)),
+                   chain_preserving_labour_first = viable %>% arrange(desc(chain_kg_per_hr), total_hr_per_tonne),
                    proportional = {
                      # STUB: true proportional allocation not yet implemented.
                      message("'proportional' strategy not yet implemented; using throughput_first")
@@ -487,7 +494,7 @@ rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strat
                    },
                    stop("Unknown strategy: '", strategy, "'. ",
                         "Use 'throughput_first', 'longevity_first', 'labour_hours_first', ",
-                        "'chain_preserving_first', or 'proportional'.")
+                        "'chain_preserving_first', 'chain_preserving_labour_first', or 'proportional'.")
   )
   
   ranked %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne, -chain_kg_per_hr)
@@ -513,7 +520,7 @@ rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strat
 #                             heat        = "sector_heat")
 #   strategy              "throughput_first" | "longevity_first" |
 #                         "labour_hours_first" | "chain_preserving_first" |
-#                         "proportional"
+#                         "chain_preserving_labour_first" | "proportional"
 #                         labour_hours_first selects, among currently viable
 #                         combos, the one with the lowest total operator-hours
 #                         per tonne (manual + powered combined), recomputed
@@ -528,6 +535,18 @@ rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strat
 #                         alive, then P1a/P1b (plain bucking), then P3/P4
 #                         (slabbing) and P2 (disc-bucking) as those die off.
 #                         See rank_combos()'s chain_kg_per_hr for the metric.
+#                         Ties are common (every combo sharing a chainsaw type
+#                         within a pathway has identical chain_kg_per_hr,
+#                         since it only depends on the chainsaw step), and
+#                         chain_preserving_first breaks them by whatever order
+#                         combos happen to appear in -- it can go a whole run
+#                         without ever picking a much cheaper downstream tool
+#                         (e.g. the woodsplitter) purely by chance.
+#                         chain_preserving_labour_first uses the identical
+#                         chain-efficiency ranking but breaks ties by lowest
+#                         total_hr_per_tonne instead, so it still preserves
+#                         chains first but no longer wastes labour on whichever
+#                         downstream tool happens to sort first.
 #   data                  list returned by load_data()
 #   run_label             optional string for audit table and plot titles;
 #                         defaults to a paste of the sector scenario IDs
