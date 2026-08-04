@@ -198,6 +198,11 @@ plot_component_wear <- function(wear_df, out_dir = ".") {
   ggsave(fname, p, width = 11, height = 7, dpi = 150)
   message("Saved: ", fname)
   fname
+  
+  fname <- file.path(out_dir, "component_wear.pdf")
+  ggsave(fname, p, width = 11, height = 7, dpi = 150)
+  message("Saved: ", fname)
+  fname
 }
 
 # =============================================================================
@@ -270,6 +275,11 @@ plot_combo_survival <- function(survival_df, out_dir = ".") {
     theme_chart()
 
   fname <- file.path(out_dir, "combo_survival.png")
+  ggsave(fname, p, width = 9, height = 7, dpi = 150)
+  message("Saved: ", fname)
+  fname
+  
+  fname <- file.path(out_dir, "combo_survival.pdf")
   ggsave(fname, p, width = 9, height = 7, dpi = 150)
   message("Saved: ", fname)
   fname
@@ -361,6 +371,11 @@ plot_life_sensitivity_sweep <- function(sweep_df, out_dir = ".") {
     p <- p + labs(caption = "Open circle = never failed within the simulation horizon")
 
   fname <- file.path(out_dir, "life_sensitivity_sweep.png")
+  ggsave(fname, p, width = 9, height = 6, dpi = 150)
+  message("Saved: ", fname)
+  fname
+  
+  fname <- file.path(out_dir, "life_sensitivity_sweep.pdf")
   ggsave(fname, p, width = 9, height = 6, dpi = 150)
   message("Saved: ", fname)
   fname

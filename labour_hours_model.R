@@ -323,6 +323,11 @@ plot_hours_over_time <- function(eff_hrs, out_dir = ".") {
     ggsave(fname, p, width = 10, height = 6, dpi = 150)
     message("Saved: ", fname)
     fname
+    
+    fname <- file.path(out_dir, paste0("effective_hours_", file_suffix, ".pdf"))
+    ggsave(fname, p, width = 10, height = 6, dpi = 150)
+    message("Saved: ", fname)
+    fname
   }
   
   # Monthly labour demand, in full-time-equivalent workers (40 hr/week)

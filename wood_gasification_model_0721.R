@@ -13,7 +13,7 @@
 #             electricity  = "electricity_5",
 #             water        = "water",
 #             heat         = "heat"),
-#     strategy = "labour_hours_first",
+#     strategy = "chain_preserving_labour_first",
 #     data     = dat
 # )
 #   plot_results(result)
@@ -1056,6 +1056,11 @@ plot_results <- function(result, out_dir = ".",
     ggsave(fname, p, width = 11, height = 6, dpi = 150)
     message("Saved: ", fname)
     fname
+    
+    fname <- file.path(out_dir, paste0(safe_label, "_", strategy, "_production.pdf"))
+    ggsave(fname, p, width = 11, height = 6, dpi = 150)
+    message("Saved: ", fname)
+    fname
   }
   
   # ---------------------------------------------------------------------------
@@ -1149,6 +1154,11 @@ plot_results <- function(result, out_dir = ".",
     ggsave(fname, p, width = 11, height = 6, dpi = 150)
     message("Saved: ", fname)
     fname
+    
+    fname <- file.path(out_dir, paste0(safe_label, "_", strategy, "_ramp.pdf"))
+    ggsave(fname, p, width = 11, height = 6, dpi = 150)
+    message("Saved: ", fname)
+    fname
   }
   
   # ---------------------------------------------------------------------------
@@ -1223,6 +1233,12 @@ plot_results <- function(result, out_dir = ".",
 
     fname <- file.path(out_dir,
                        paste0(safe_label, "_", strategy, "_", type_label, "_stockpile.png"))
+    ggsave(fname, p, width = 10, height = 6, dpi = 150)
+    message("Saved: ", fname)
+    fname
+    
+    fname <- file.path(out_dir,
+                       paste0(safe_label, "_", strategy, "_", type_label, "_stockpile.pdf"))
     ggsave(fname, p, width = 10, height = 6, dpi = 150)
     message("Saved: ", fname)
     fname
