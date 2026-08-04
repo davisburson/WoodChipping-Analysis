@@ -1,0 +1,17 @@
+param,value,units
+hours_per_day,10.00,hours
+days_per_month,30.00,hours
+Working hours per year,3650.00,
+wood_mj_per_kg,16.00,
+elec_efficiency,0.10,
+mj_per_kwh,3.60,
+kwh_per_twh,1000000000.00,
+syngas_power_reduction,0.20,
+kg_wood_per_kwh_elec,2.25,
+syngas_wood_kg_hr        ,4.32,
+stationary_derating_factor,0.1,fraction
+gasifier_build_rate_hp_per_day,8300000.00,
+ramp_delay_months,2,
+truck_ramp_months,2,
+farm_gate_ramp_months,9,
+elec_water_duty_cycle,0.75,
