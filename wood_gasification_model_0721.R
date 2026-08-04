@@ -24,14 +24,20 @@
 #   1. Configuration
 #   2. load_data()
 #   3. compute_sector_ramps()   -- internal, called by simulate()
-#   4. build_tool_capacity()    -- internal, called by simulate()
-#   5. build_combos()           -- internal, called by simulate()
-#   6. rank_combos()            -- internal, called each combo selection
-#   7. simulate()               -- main entry point
-#   8. plot_results()
+#   4. build_tool_capacity()    -- internal, T0 per-tool diagnostic only
+#   5. build_component_pools()  -- internal, called by simulate() (shared-
+#                                  component stock ledger; see note below)
+#   6. build_combos()           -- internal, called by simulate()
+#   7. rank_combos()            -- internal, called each combo selection
+#   8. simulate()               -- main entry point
+#   9. shared plotting helpers  -- palette/theme/subtitle/x-axis truncation,
+#                                  reused by plot_results() below AND by
+#                                  wear_sensitivity_model.R's charts
+#  10. plot_results()
 # =============================================================================
 
 library(tidyverse)
+library(ggrepel)
 
 # =============================================================================
 # 0. CONFIGURATION — edit these before running
@@ -43,6 +49,14 @@ HOURS_PER_MONTH       <- 300               # 10 hrs/day x 30 days
 PRODUCTION_MULTIPLIER <- 1.00              # monthly target = demand x this
 RAMP_DELAY_MONTHS     <- 2                 # months before any chunk demand begins
 
+# Okabe-Ito colourblind-safe palette, used throughout this project's charts.
+# The stock palette's pale yellow (#F0E442) is swapped for a darker
+# goldenrod -- same hue family (still reads as "yellow", stays distinct from
+# the orange), but legible for small text/thin lines on a white background,
+# where the original was not.
+OKABE_ITO <- c("#0072B2", "#E69F00", "#009E73", "#B8860B",
+               "#56B4E9", "#CC79A7", "#000000")
+
 # Short code legend (used in combo column names):
 #   csp = chainsaw_petrol       csb = chainsaw_battery
 #   csc = chainsaw_corded       axs = axe_splitting
@@ -52,6 +66,12 @@ RAMP_DELAY_MONTHS     <- 2                 # months before any chunk demand begi
 #   skl = skillsaw              drs = dropsaw
 #   tbi = tablesaw_industrial   tbr = tablesaw_residential
 #   wcp = woodchipper
+
+# The three chainsaw tool_ids, all of which draw on the shared "chain" pool
+# (see build_component_pools()). Used by rank_combos()'s chain_preserving_
+# first strategy to identify which step of a combo (if any) is a chainsaw
+# step.
+CHAIN_TOOL_IDS <- c("chainsaw_petrol", "chainsaw_battery", "chainsaw_corded")
 
 TOOL_SHORT_CODES <- c(
   chainsaw_petrol      = "csp",
@@ -77,8 +97,8 @@ TOOL_SHORT_CODES <- c(
 SECTOR_META <- tibble::tibble(
   sector       = c("trucks", "electricity", "water", "farm_gate"),
   display_name = c("Trucks", "Electricity", "Water", "Farm gate"),
-  fill_col     = c("#378ADD", "#7F77DD", "#1D9E75", "#BA7517"),
-  line_col     = c("#185FA5", "#534AB7", "#0F6E56", "#854F0B")
+  fill_col     = OKABE_ITO[1:4],
+  line_col     = OKABE_ITO[1:4]
 )
 
 # =============================================================================
@@ -223,11 +243,20 @@ compute_sector_ramps <- function(sectors, scenarios, params) {
 }
 
 # =============================================================================
-# 3. BUILD TOOL CAPACITY  (internal — called by simulate())
+# 3. BUILD TOOL CAPACITY  (internal — T0 diagnostic only, NOT what simulate()
+#    uses for its live ledger — see build_component_pools() below)
 # =============================================================================
-# Collapses multi-row tools CSV to one row per tool_id.
-# All components on a tool run simultaneously; the binding component
-# (shortest effective life) determines when the fleet fails.
+# Collapses multi-row tools CSV to one row per tool_id, picking the component
+# with the lowest effective_life_hrs as that tool's binding component AT T0,
+# considered in isolation.
+#
+# CAVEAT: several components (e.g. "chain") are shared physical stock across
+# multiple tool_ids — see build_component_pools() below. This function treats
+# every tool_id as if it had exclusive access to its own copy of each
+# component, so for a shared component its total_fleet_hrs/remaining_fleet_hrs
+# overstate what that one tool_id actually has available once other tool_ids
+# drawing on the same pool are accounted for. Useful for eyeballing each
+# tool's weakest link at T0; simulate() uses build_component_pools() instead.
 #
 # LIMITATION: total_component_hours = total_stock_units * component_life_hrs
 # assumes every component is brand new at catastrophe time. Results are an
@@ -252,7 +281,64 @@ build_tool_capacity <- function(tools) {
 }
 
 # =============================================================================
-# 4. BUILD COMBOS  (internal — called by simulate())
+# 4. BUILD COMPONENT POOLS  (internal — called by simulate())
+# =============================================================================
+# Several components are shared physical stock across multiple tool_ids --
+# e.g. "chain" fits chainsaw_petrol, chainsaw_battery, and chainsaw_corded
+# alike, and the Tools CSV encodes this by repeating an IDENTICAL
+# total_component_hours value on every sharing tool_id's row (the CSV
+# schema requires one row per (tool_id, component), but the underlying
+# stock is the same physical inventory). Treating each of those rows as an
+# independent stockpile -- which build_tool_capacity() does -- multiplies
+# the true available stock by however many tool_ids share it, and also
+# silently drops any tool_id for which the shared component isn't its own
+# binding one (e.g. petrol chainsaws wear chains too, but chain is never
+# petrol's binding component, so its chain usage was never tracked at all).
+#
+# This collapses the Tools CSV to one row per unique *component name* --
+# the real unit of shared physical stock -- taking total_component_hours
+# once (warning if sharing rows disagree, which would indicate a data
+# error). simulate() decrements a component's single remaining_pool_hrs
+# value every time ANY tool_id that uses that component runs, however many
+# tool_ids draw on it, and a tool_id's current binding constraint is
+# min(remaining_pool_hrs) across all components it depends on -- which can
+# shift over time as shared pools deplete unevenly.
+
+build_component_pools <- function(tools) {
+  inconsistent <- tools %>%
+    group_by(component) %>%
+    summarise(n_distinct_hours = n_distinct(round(total_component_hours, 2)),
+              .groups = "drop") %>%
+    filter(n_distinct_hours > 1)
+
+  if (nrow(inconsistent) > 0)
+    warning("Component(s) with inconsistent total_component_hours across ",
+            "the tool_ids that share them (using the first value found): ",
+            paste(inconsistent$component, collapse = ", "))
+
+  tools %>%
+    distinct(component, .keep_all = TRUE) %>%
+    transmute(component,
+              total_pool_hrs     = total_component_hours,
+              remaining_pool_hrs = total_component_hours)
+}
+
+# tool_id -> character vector of component names that tool depends on.
+build_tool_pool_map <- function(tools) {
+  split(tools$component, tools$tool_id)
+}
+
+# A tool_id's current remaining life = the minimum remaining hours across
+# every pool it draws on (its current binding constraint). Returns 0 for an
+# unrecognised tool_id.
+tool_remaining_hrs <- function(tool_id, pool_state, tool_pool_map) {
+  comps <- tool_pool_map[[tool_id]]
+  if (is.null(comps)) return(0)
+  min(pool_state[comps], na.rm = TRUE)
+}
+
+# =============================================================================
+# 5. BUILD COMBOS  (internal — called by simulate())
 # =============================================================================
 # Cartesian product of tool choices across steps for each pathway.
 # Each combo is one fully-specified production chain from log to output form.
@@ -308,24 +394,31 @@ build_combos <- function(pathways) {
 }
 
 # =============================================================================
-# 5. RANK COMBOS  (internal — called each combo selection within simulate())
+# 7. RANK COMBOS  (internal — called each combo selection within simulate())
 # =============================================================================
-# Filters to viable combos (every step tool has remaining_fleet_hrs > 0) and
-# sorts by strategy. Called after every combo run so tool_state is current.
+# Filters to viable combos (every step's tool has tool_remaining_hrs() > 0,
+# i.e. every pool it depends on is non-empty) and sorts by strategy. Called
+# after every combo run so pool_state is current.
 #
 # min_remaining_life is in bottleneck-equivalent hours:
 #   remaining_hrs[step] * (bottleneck_kg_hr / step_tput)
 # A fast upstream step runs proportionally fewer hours, so its remaining
 # life is scaled down before taking the minimum across steps.
+#
+# chain_kg_per_hr backs the chain_preserving_first strategy: kg produced per
+# hour of the shared "chain" pool consumed (see CHAIN_TOOL_IDS). P1a/P1b's
+# plain bucking is far more chain-efficient than P2's disc-bucking or P3/P4's
+# slabbing, and combos with no chainsaw step (P5) rank above all of them
+# since they don't touch the chain pool at all.
 
-rank_combos <- function(combos, tool_state, installed_base, strategy) {
+rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strategy) {
   combo_scores <- combos %>%
     rowwise() %>%
     mutate(
       viable = {
         ids       <- str_split(tool_ids, "\\|")[[1]]
-        remaining <- tool_state[ids]
-        remaining[is.na(remaining)] <- 0
+        remaining <- vapply(ids, tool_remaining_hrs, numeric(1),
+                             pool_state = pool_state, tool_pool_map = tool_pool_map)
         all(remaining > 0)
       },
       # Fleet throughput: bottleneck is the step with the lowest
@@ -347,8 +440,8 @@ rank_combos <- function(combos, tool_state, installed_base, strategy) {
         tputs <- str_split(step_tputs, "\\|")[[1]] %>% as.numeric()
         bases <- installed_base[ids]
         bases[is.na(bases)] <- 0
-        remaining <- tool_state[ids]
-        remaining[is.na(remaining)] <- 0
+        remaining <- vapply(ids, tool_remaining_hrs, numeric(1),
+                             pool_state = pool_state, tool_pool_map = tool_pool_map)
         fleet_tputs <- tputs * bases
         if (!viable) 0 else min(remaining * (fleet_bottleneck_kg_hr / fleet_tputs))
       },
@@ -356,22 +449,37 @@ rank_combos <- function(combos, tool_state, installed_base, strategy) {
       # across all steps (manual + powered combined -- see labour_hours_
       # model.R for a manual/powered split of the same underlying figure).
       # This is a per-unit, fleet-independent figure: it does not change
-      # as tool_state depletes, only the set of *viable* combos does.
+      # as pool_state depletes, only the set of *viable* combos does.
       total_hr_per_tonne = {
         tputs <- str_split(step_tputs, "\\|")[[1]] %>% as.numeric()
         sum(1000 / tputs)
+      },
+      # Chain-preservation metric: kg produced per hour of "chain" pool
+      # consumed. A chain-hour is wear regardless of how much wood that hour
+      # cuts, so this is just the chainsaw step's own gross_kg_hr (P1's plain
+      # bucking is ~5-13x faster per chain-hour than P2's disc-bucking or
+      # P3/P4's slabbing -- milling boards with a chainsaw is slow). Combos
+      # with no chainsaw step at all (P5, wood chipper) consume zero
+      # chain-hours and rank above everything else, since Inf sorts first
+      # under desc().
+      chain_kg_per_hr = {
+        ids          <- str_split(tool_ids,   "\\|")[[1]]
+        tputs        <- str_split(step_tputs, "\\|")[[1]] %>% as.numeric()
+        chainsaw_idx <- which(ids %in% CHAIN_TOOL_IDS)
+        if (length(chainsaw_idx) == 0) Inf else tputs[chainsaw_idx[1]]
       }
     ) %>%
     ungroup()
-  
+
   viable <- combo_scores %>% filter(viable)
   if (nrow(viable) == 0)
-    return(viable %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne))
-  
+    return(viable %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne, -chain_kg_per_hr))
+
   ranked <- switch(strategy,
-                   throughput_first    = viable %>% arrange(desc(fleet_bottleneck_kg_hr)),
-                   longevity_first      = viable %>% arrange(desc(min_remaining_life)),
-                   labour_hours_first  = viable %>% arrange(total_hr_per_tonne),
+                   throughput_first       = viable %>% arrange(desc(fleet_bottleneck_kg_hr)),
+                   longevity_first        = viable %>% arrange(desc(min_remaining_life)),
+                   labour_hours_first     = viable %>% arrange(total_hr_per_tonne),
+                   chain_preserving_first = viable %>% arrange(desc(chain_kg_per_hr)),
                    proportional = {
                      # STUB: true proportional allocation not yet implemented.
                      message("'proportional' strategy not yet implemented; using throughput_first")
@@ -379,14 +487,14 @@ rank_combos <- function(combos, tool_state, installed_base, strategy) {
                    },
                    stop("Unknown strategy: '", strategy, "'. ",
                         "Use 'throughput_first', 'longevity_first', 'labour_hours_first', ",
-                        "or 'proportional'.")
+                        "'chain_preserving_first', or 'proportional'.")
   )
   
-  ranked %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne)
+  ranked %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne, -chain_kg_per_hr)
 }
 
 # =============================================================================
-# 6. SIMULATE  (main entry point)
+# 8. SIMULATE  (main entry point)
 # =============================================================================
 # Runs a monthly simulation for one sector configuration + strategy combination.
 #
@@ -404,7 +512,8 @@ rank_combos <- function(combos, tool_state, installed_base, strategy) {
 #                             water       = "sector_water",
 #                             heat        = "sector_heat")
 #   strategy              "throughput_first" | "longevity_first" |
-#                         "labour_hours_first" | "proportional"
+#                         "labour_hours_first" | "chain_preserving_first" |
+#                         "proportional"
 #                         labour_hours_first selects, among currently viable
 #                         combos, the one with the lowest total operator-hours
 #                         per tonne (manual + powered combined), recomputed
@@ -413,6 +522,12 @@ rank_combos <- function(combos, tool_state, installed_base, strategy) {
 #                         remaining component life entirely, so it can select
 #                         a combo with a very small installed base if that
 #                         combo is the most labour-efficient per unit.
+#                         chain_preserving_first selects the combo with the
+#                         highest kg produced per hour of the shared "chain"
+#                         pool consumed -- P5 (no chainsaw) ranks first while
+#                         alive, then P1a/P1b (plain bucking), then P3/P4
+#                         (slabbing) and P2 (disc-bucking) as those die off.
+#                         See rank_combos()'s chain_kg_per_hr for the metric.
 #   data                  list returned by load_data()
 #   run_label             optional string for audit table and plot titles;
 #                         defaults to a paste of the sector scenario IDs
@@ -440,7 +555,16 @@ rank_combos <- function(combos, tool_state, installed_base, strategy) {
 #   ramp_progress         — fraction 0-1 through the active sector's ramp
 #   state_<combo_id>      — "idle" | "contributing" | "dead"
 #   kg_<combo_id>         — kg produced by this combo this month
-#   remaining_hrs_<tool>  — remaining fleet hours (start-of-month snapshot)
+#   remaining_hrs_<tool>       — tool's current binding constraint, i.e.
+#                                min remaining hours across the pools that
+#                                tool depends on (start-of-month snapshot).
+#                                Shared pools (e.g. "chain") are reflected
+#                                identically across every tool_id that draws
+#                                on them.
+#   remaining_hrs_pool_<component> — remaining hours in the underlying
+#                                component pool itself (start-of-month
+#                                snapshot). One column per unique component
+#                                name; see build_component_pools().
 #
 # The resolved sector_ramps tibble is attached as attr(result, "sector_ramps").
 
@@ -480,10 +604,11 @@ simulate <- function(sectors,
   # Initialise state
   # --------------------------------------------------------------------------
   
-  tool_capacity  <- build_tool_capacity(data$tools)
+  pools          <- build_component_pools(data$tools)
+  tool_pool_map  <- build_tool_pool_map(data$tools)
   combos         <- build_combos(data$pathways)
-  tool_state     <- setNames(tool_capacity$remaining_fleet_hrs, tool_capacity$tool_id)
-  installed_base <- setNames(tool_capacity$installed_base_med,  tool_capacity$tool_id)
+  pool_state     <- setNames(pools$remaining_pool_hrs, pools$component)
+  installed_base <- data$tools %>% distinct(tool_id, installed_base_med) %>% deframe()
   
   stockpile_chunks <- 0
   stockpile_strips <- 0
@@ -495,9 +620,9 @@ simulate <- function(sectors,
   
   for (month in seq_len(max_months)) {
     
-    # ---- 1. Snapshot tool state (start of month) ---------------------------
-    
-    tool_state_som <- tool_state
+    # ---- 1. Snapshot pool state (start of month) ----------------------------
+
+    pool_state_som <- pool_state
     
     # ---- 2. Chunk demand this month (ramped) --------------------------------
     # Sectors deploy sequentially after the delay period: trucks first, then
@@ -561,25 +686,26 @@ simulate <- function(sectors,
       if (target_remaining <= 0) next
       
       while (target_remaining > 0) {
-        ranked <- rank_combos(combos, tool_state, installed_base, strategy) %>%
+        ranked <- rank_combos(combos, pool_state, tool_pool_map, installed_base, strategy) %>%
           filter(output_form == output_type)
         if (nrow(ranked) == 0) break
-        
+
         combo          <- ranked %>% slice(1)
         cid            <- combo$global_combo_id
         tool_ids_vec   <- str_split(combo$tool_ids,   "\\|")[[1]]
         step_tputs_vec <- str_split(combo$step_tputs, "\\|")[[1]] %>% as.numeric()
-        
+
         fleet_tputs   <- step_tputs_vec * installed_base[tool_ids_vec]
         fleet_btn_idx <- which.min(fleet_tputs)
-        
+
         # Ideal fleet-hours per step: (target / fleet_tput) * installed_base
         ideal_fleet_hrs <- (target_remaining / fleet_tputs) *
           installed_base[tool_ids_vec]
-        
+
         step_ceilings <- pmin(
           hours_per_month * installed_base[tool_ids_vec],
-          tool_state[tool_ids_vec]
+          vapply(tool_ids_vec, tool_remaining_hrs, numeric(1),
+                 pool_state = pool_state, tool_pool_map = tool_pool_map)
         )
         
         max_ratio <- max(ideal_fleet_hrs / step_ceilings)
@@ -597,8 +723,12 @@ simulate <- function(sectors,
         kg_this_combo <- max(0, min(kg_this_combo, target_remaining))
         
         for (i in seq_along(tool_ids_vec)) {
-          tid             <- tool_ids_vec[i]
-          tool_state[tid] <- max(0, tool_state[tid] - actual_fleet_hrs[i])
+          tid   <- tool_ids_vec[i]
+          comps <- tool_pool_map[[tid]]
+          # Every component a tool depends on wears simultaneously when the
+          # tool runs -- including shared pools also drawn on by other
+          # tool_ids, which is exactly the point of pooling them.
+          pool_state[comps] <- pmax(0, pool_state[comps] - actual_fleet_hrs[i])
         }
         
         if (output_type == "chunks") produced_chunks <- produced_chunks + kg_this_combo
@@ -615,8 +745,9 @@ simulate <- function(sectors,
     dead_mask <- combos %>%
       rowwise() %>%
       mutate(dead = {
-        remaining <- tool_state[str_split(tool_ids, "\\|")[[1]]]
-        remaining[is.na(remaining)] <- 0
+        ids       <- str_split(tool_ids, "\\|")[[1]]
+        remaining <- vapply(ids, tool_remaining_hrs, numeric(1),
+                             pool_state = pool_state, tool_pool_map = tool_pool_map)
         any(remaining <= 0)
       }) %>%
       pull(dead)
@@ -641,7 +772,10 @@ simulate <- function(sectors,
       (stockpile_strips_som  + produced_strips  >= monthly_demand_strips)
     
     # ---- 9. Assemble audit row ---------------------------------------------
-    
+
+    tool_remaining_som <- vapply(names(tool_pool_map), tool_remaining_hrs, numeric(1),
+                                 pool_state = pool_state_som, tool_pool_map = tool_pool_map)
+
     results[[month]] <- bind_cols(
       tibble(
         month                 = month,
@@ -661,7 +795,8 @@ simulate <- function(sectors,
       ),
       as_tibble(as.list(combo_states)) %>% rename_with(~ paste0("state_", .x)),
       as_tibble(as.list(combo_kg))     %>% rename_with(~ paste0("kg_",    .x)),
-      as_tibble(as.list(tool_state_som)) %>% rename_with(~ paste0("remaining_hrs_", .x))
+      as_tibble(as.list(tool_remaining_som)) %>% rename_with(~ paste0("remaining_hrs_", .x)),
+      as_tibble(as.list(pool_state_som))     %>% rename_with(~ paste0("remaining_hrs_pool_", .x))
     )
   }
   
@@ -671,7 +806,69 @@ simulate <- function(sectors,
 }
 
 # =============================================================================
-# 7. PLOT RESULTS
+# 9. SHARED PLOTTING HELPERS
+# =============================================================================
+# Chart style convention used throughout this project (here and in
+# wear_sensitivity_model.R, which reuses these functions rather than
+# redefining them): no chart titles; no legends -- lines/points/bars are
+# labelled directly, with ggrepel used only when a plain label would
+# otherwise overlap something (leader lines should be the exception, not
+# the rule); a colourblind-safe palette (OKABE_ITO, defined in section 0);
+# Title Case axis labels with units; light horizontal gridlines with no
+# vertical gridlines -- tick marks carry the x-axis instead, except on
+# log-scaled axes where gridlines meaningfully aid reading the non-linear
+# spacing; and month-axis charts truncated a few months past peak demand
+# rather than run out to the full simulation horizon.
+
+# Base theme for every chart. Pass log_x = TRUE for a log-scaled x-axis to
+# keep its vertical gridlines (all other charts omit them).
+theme_chart <- function(log_x = FALSE) {
+  base <- theme_minimal(base_size = 12) +
+    theme(
+      plot.subtitle       = element_text(colour = "grey45", size = 9, margin = margin(b = 10)),
+      plot.caption        = element_text(colour = "grey55", size = 7.5, hjust = 0),
+      panel.grid.minor    = element_blank(),
+      panel.grid.major.x  = element_blank(),
+      panel.grid.major.y  = element_line(colour = "grey90", linewidth = 0.3),
+      axis.ticks.x        = element_line(colour = "grey50", linewidth = 0.3),
+      axis.ticks.length.x = unit(4, "pt"),
+      legend.position     = "none",
+      strip.text          = element_text(face = "bold", size = 9, hjust = 0),
+      axis.title          = element_text(size = 10.5),
+      axis.text           = element_text(size = 9)
+    )
+  if (log_x)
+    base <- base + theme(panel.grid.major.x = element_line(colour = "grey90", linewidth = 0.3))
+  base
+}
+
+# Subtitle text naming only the scenario shown (sectors + strategy) -- no
+# chart-methodology description. run_label defaults (in simulate()) to
+# "role=scenario_id | role=scenario_id | ..."; this extracts the scenario_id
+# values out of that and falls back to the raw run_label for custom labels.
+scenario_subtitle <- function(run_label, strategy) {
+  scenario_ids <- str_extract_all(run_label, "(?<==)[^|]+")[[1]] %>% str_trim()
+  if (length(scenario_ids) == 0) scenario_ids <- run_label
+
+  scenario_txt <- scenario_ids %>% str_replace_all("_", " ") %>% str_to_title() %>%
+    paste(collapse = " + ")
+  strategy_txt <- strategy %>% str_replace_all("_", " ") %>% str_to_title()
+
+  paste0(scenario_txt, "  —  ", strategy_txt, " Strategy")
+}
+
+# Month at which chunk demand finishes ramping to its ceiling, plus a small
+# buffer -- charts with month on the x-axis are truncated here rather than
+# running the full simulation horizon, since the long flat tail after
+# everything has already stabilised carries no information.
+ramp_complete_month <- function(sim_result, buffer_months = 10) {
+  complete_months <- sim_result$month[sim_result$active_ramp_sector == "complete"]
+  base_month <- if (length(complete_months) > 0) min(complete_months) else max(sim_result$month)
+  min(base_month + buffer_months, max(sim_result$month))
+}
+
+# =============================================================================
+# 10. PLOT RESULTS
 # =============================================================================
 # Saves up to four PNGs:
 #
@@ -680,22 +877,22 @@ simulate <- function(sectors,
 #   <run_label>_<strategy>_chunks_stockpile.png  (only if production_multiplier > 1)
 #   <run_label>_<strategy>_strips_stockpile.png  (only if strips > 0 and mult > 1)
 #
+# Charts have no titles; each carries a small subtitle naming only the
+# sectors/strategy shown (scenario_subtitle(), see SHARED PLOTTING HELPERS).
+#
 # Arguments:
 #   result                tibble returned by simulate()
-#   title                 optional string; defaults to run_label | strategy
 #   out_dir               directory for output PNGs
 #   production_multiplier controls whether stockpile panels are emitted;
 #                         pass the same value used in simulate()
 
-plot_results <- function(result, title = NULL, out_dir = ".",
+plot_results <- function(result, out_dir = ".",
                          production_multiplier = PRODUCTION_MULTIPLIER) {
-  
+
   run_label <- result$run_label[1]
   strategy  <- result$strategy[1]
   safe_label <- gsub("[^A-Za-z0-9_-]", "_", run_label)
-  
-  if (is.null(title)) title <- paste0(run_label, "  |  ", strategy)
-  
+
   sector_ramps <- attr(result, "sector_ramps")
   if (is.null(sector_ramps))
     warning("plot_results: sector_ramps attribute missing — ramp chart unavailable.")
@@ -738,29 +935,28 @@ plot_results <- function(result, title = NULL, out_dir = ".",
   # ---------------------------------------------------------------------------
   
   save_production_chart <- function() {
-    # Okabe-Ito colourblind-safe palette
-    COL_CHUNKS <- "#0072B2"   # blue
-    COL_STRIPS <- "#E69F00"   # amber
-    COL_FAIL   <- "#D55E00"   # vermillion
-    
+    COL_CHUNKS <- OKABE_ITO[1]
+    COL_STRIPS <- OKABE_ITO[2]
+    COL_FAIL   <- "#D55E00"   # vermillion, reserved for the failure marker
+
     max_month  <- max(result$month)
     first_fail <- if (any(!result$production_sufficient))
       min(result$month[!result$production_sufficient]) else NULL
-    
+
     # Show the full simulation horizon, or stop a few months past first failure
     # so the drop-off is visible without a long empty tail.
     plot_end <- if (!is.null(first_fail))
       min(max_month, first_fail + 5L) else max_month
-    
+
     result_plot <- result %>% filter(month <= plot_end)
     bands       <- make_ramp_bands(plot_end)
     has_strips  <- any(result$kg_target_strips > 0)
-    
+
     # Strips share the left axis, scaled to chunks range, with a right sec_axis.
     chunks_max <- max(result_plot$kg_produced_chunks, na.rm = TRUE)
     strips_max <- if (has_strips) max(result_plot$kg_produced_strips, na.rm = TRUE) else 0
     sf <- if (has_strips && strips_max > 0) chunks_max / strips_max else 1
-    
+
     prod_data <- tibble(
       month         = result_plot$month,
       Chunks        = result_plot$kg_produced_chunks,
@@ -768,52 +964,64 @@ plot_results <- function(result, title = NULL, out_dir = ".",
     ) %>%
       pivot_longer(-month, names_to = "type", values_to = "kg") %>%
       filter(!(type == "Strips_scaled" & !has_strips))
-    
+
     type_colours <- c(Chunks = COL_CHUNKS, Strips_scaled = COL_STRIPS)
-    type_labels  <- c(Chunks = "Chunks",   Strips_scaled = "Strips")
-    
+
+    # Direct label at each series' tallest bar instead of a legend.
+    series_labels <- prod_data %>%
+      group_by(type) %>%
+      slice_max(kg, n = 1, with_ties = FALSE) %>%
+      ungroup() %>%
+      mutate(label = recode(type, Chunks = "Chunks", Strips_scaled = "Strips"))
+
     p <- ggplot(prod_data, aes(x = month))
-    
+
     if (!is.null(bands)) {
       p <- p + geom_rect(
         data = bands,
         aes(xmin = xmin, xmax = xmax, ymin = -Inf, ymax = Inf, fill = I(fill)),
         inherit.aes = FALSE, alpha = 0.25)
     }
-    
+
     p <- p +
       geom_col(aes(y = kg, fill = type),
                position = "dodge", width = 0.8, alpha = 0.85) +
-      scale_fill_manual(values = type_colours, labels = type_labels, name = NULL)
-    
-    # Vertical line at first failure month
+      scale_fill_manual(values = type_colours) +
+      geom_text_repel(
+        data = series_labels, aes(y = kg, label = label, colour = type),
+        nudge_y = max(prod_data$kg, na.rm = TRUE) * 0.07, force = 1,
+        fontface = "bold", size = 3.4, segment.size = 0.3, box.padding = 0.2, seed = 1
+      ) +
+      scale_colour_manual(values = type_colours)
+
+    # Vertical line + direct label at first failure month
     if (!is.null(first_fail)) {
-      p <- p + geom_vline(xintercept = first_fail,
-                          colour = COL_FAIL, linewidth = 0.8, linetype = "dashed")
+      p <- p +
+        geom_vline(xintercept = first_fail,
+                   colour = COL_FAIL, linewidth = 0.8, linetype = "dashed") +
+        annotate("text", x = first_fail, y = Inf, label = "First shortfall",
+                 colour = COL_FAIL, size = 3, fontface = "bold",
+                 hjust = -0.05, vjust = 3.2)
     }
-    
+
     p <- p +
       scale_x_continuous(breaks = seq(0, plot_end, by = 6), expand = c(0, 0)) +
       scale_y_continuous(
-        name   = "Chunks (kg / month)",
+        name   = "Chunks Produced (kg/Month)",
         labels = scales::label_scientific(),
-        expand = expansion(mult = c(0, 0.08)),
+        expand = expansion(mult = c(0, 0.12)),
         sec.axis = if (has_strips && sf != 1)
           sec_axis(~ . / sf,
-                   name   = "Strips (kg / month)",
+                   name   = "Strips Produced (kg/Month)",
                    labels = scales::label_scientific())
         else
           waiver()
       ) +
-      labs(title = paste0(title, "  \u2014  Monthly production"),
-           x = "Month") +
-      theme_minimal(base_size = 12) +
-      theme(plot.title         = element_text(face = "bold", size = 14),
-            panel.grid.minor   = element_blank(),
-            legend.position    = "bottom",
-            axis.title.y.right = element_text(colour = COL_STRIPS),
+      labs(subtitle = scenario_subtitle(run_label, strategy), x = "Month") +
+      theme_chart() +
+      theme(axis.title.y.right = element_text(colour = COL_STRIPS),
             axis.text.y.right  = element_text(colour = COL_STRIPS))
-    
+
     if (!is.null(bands)) {
       band_labels <- bands %>%
         filter(label != "Complete") %>%
@@ -824,7 +1032,7 @@ plot_results <- function(result, title = NULL, out_dir = ".",
         inherit.aes = FALSE, vjust = 1.4, hjust = 0.5,
         size = 3, colour = "grey30", fontface = "bold")
     }
-    
+
     fname <- file.path(out_dir, paste0(safe_label, "_", strategy, "_production.png"))
     ggsave(fname, p, width = 11, height = 6, dpi = 150)
     message("Saved: ", fname)
@@ -837,12 +1045,10 @@ plot_results <- function(result, title = NULL, out_dir = ".",
   
   save_ramp_chart <- function() {
     if (is.null(sector_ramps)) return(NULL)
-    
-    # Okabe-Ito colourblind-safe palette (excluding red/vermillion reserved for failures)
-    OKABE_ITO <- c("#0072B2", "#E69F00", "#009E73", "#F0E442",
-                   "#56B4E9", "#CC79A7", "#000000")
-    
-    max_month  <- max(result$month)
+
+    # Truncate a few months past ramp completion -- the chart is flat and
+    # uninformative for the remaining ~100 months of a typical run.
+    max_month  <- ramp_complete_month(result)
     months_seq <- seq_len(max_month)
     ramp_delay <- sector_ramps$sector_start[1]
     
@@ -916,14 +1122,10 @@ plot_results <- function(result, title = NULL, out_dir = ".",
       scale_x_continuous(breaks = seq(0, max_month, by = 6), expand = c(0, 0)) +
       scale_y_continuous(labels = scales::label_scientific(),
                          expand = expansion(mult = c(0, 0.12))) +
-      labs(title = paste0(title, "  \u2014  Chunk demand ramp by sector"),
-           x = "Month", y = "Chunk demand (kg / month)") +
-      guides(colour = "none") +
-      theme_minimal(base_size = 12) +
-      theme(plot.title       = element_text(face = "bold", size = 14),
-            panel.grid.minor = element_blank(),
-            legend.position  = "bottom")
-    
+      labs(subtitle = scenario_subtitle(run_label, strategy),
+           x = "Month", y = "Chunk Demand (kg/Month)") +
+      theme_chart()
+
     fname <- file.path(out_dir, paste0(safe_label, "_", strategy, "_ramp.png"))
     ggsave(fname, p, width = 11, height = 6, dpi = 150)
     message("Saved: ", fname)
@@ -951,46 +1153,55 @@ plot_results <- function(result, title = NULL, out_dir = ".",
                          stockpile     = stockpile,
                          prod_scaled   = produced * sf,
                          demand_scaled = demand   * sf)
-    
-    subtitle_type <- if (type_label == "chunks") "Chunks (gasification fuel)"
-    else                         "Strips (heating fuel)"
-    
+
+    # Which fuel this panel is for is stated in the y-axis titles themselves
+    # rather than a subtitle, which is reserved for the scenario shown.
+    stock_label <- if (type_label == "chunks") "Chunks Stockpile (kg)" else "Strips Stockpile (kg)"
+    prod_label  <- if (type_label == "chunks") "Chunks Production / Demand (kg)" else "Strips Production / Demand (kg)"
+
+    COL_STOCK  <- OKABE_ITO[1]
+    COL_DEMAND <- OKABE_ITO[2]
+
+    last_row <- panel_data %>% slice_tail(n = 1)
+    line_labels <- tibble(
+      month  = c(last_row$month, last_row$month),
+      y      = c(last_row$stockpile, last_row$demand_scaled),
+      label  = c("Stockpile", "Monthly demand"),
+      colour = c(COL_STOCK, COL_DEMAND)
+    )
+
     p <- ggplot(panel_data, aes(x = month))
-    
+
     if (!is.null(bands))
       p <- p + geom_rect(data = bands,
                          aes(xmin = xmin, xmax = xmax,
                              ymin = -Inf, ymax = Inf, fill = I(fill)),
                          inherit.aes = FALSE, alpha = 0.25)
-    
+
     p <- p +
-      geom_col(aes(y = prod_scaled), fill = "#90CAF9", alpha = 0.7, width = 0.8) +
-      geom_line(aes(y = demand_scaled, colour = "Monthly demand"),
+      geom_col(aes(y = prod_scaled), fill = "grey70", alpha = 0.6, width = 0.8) +
+      geom_line(aes(y = demand_scaled), colour = COL_DEMAND,
                 linewidth = 0.8, linetype = "dashed") +
-      geom_line(aes(y = stockpile, colour = "Stockpile"), linewidth = 1) +
-      geom_point(aes(y = stockpile, colour = "Stockpile"), size = 1.2) +
-      scale_colour_manual(name   = NULL,
-                          values = c(Stockpile       = "#0D47A1",
-                                     "Monthly demand" = "#E65100")) +
+      geom_line(aes(y = stockpile), colour = COL_STOCK, linewidth = 1) +
+      geom_point(aes(y = stockpile), colour = COL_STOCK, size = 1.2) +
+      geom_text_repel(
+        data = line_labels, aes(x = month, y = y, label = label, colour = I(colour)),
+        hjust = 0, direction = "y", nudge_x = max(months) * 0.02, force = 1,
+        fontface = "bold", size = 3.2, segment.size = 0.3, box.padding = 0.2, seed = 1
+      ) +
+      scale_x_continuous(expand = expansion(mult = c(0.02, 0.12))) +
       scale_y_continuous(
         labels   = scales::label_scientific(),
-        name     = "Stockpile (kg)",
-        sec.axis = sec_axis(~ . / sf,
-                            name   = "Monthly production / demand (kg)",
-                            labels = scales::label_scientific())) +
-      labs(title    = paste0(title, "  \u2014  ", subtitle_type, " stockpile"),
-           subtitle = "Bars = production   |   Lines = stockpile (left) and demand (right)   |   Bands = ramp phase",
-           x        = "Month") +
-      theme_minimal(base_size = 12) +
-      theme(plot.title         = element_text(face = "bold", size = 14),
-            plot.subtitle      = element_text(colour = "grey40", size = 10),
-            panel.grid.minor   = element_blank(),
-            legend.position    = "bottom",
-            axis.title.y.left  = element_text(colour = "#0D47A1"),
-            axis.text.y.left   = element_text(colour = "#0D47A1"),
-            axis.title.y.right = element_text(colour = "#444444"),
-            axis.text.y.right  = element_text(colour = "#444444"))
-    
+        name     = stock_label,
+        expand   = expansion(mult = c(0, 0.15)),
+        sec.axis = sec_axis(~ . / sf, name = prod_label, labels = scales::label_scientific())) +
+      labs(subtitle = scenario_subtitle(run_label, strategy), x = "Month") +
+      theme_chart() +
+      theme(axis.title.y.left  = element_text(colour = COL_STOCK),
+            axis.text.y.left   = element_text(colour = COL_STOCK),
+            axis.title.y.right = element_text(colour = "grey30"),
+            axis.text.y.right  = element_text(colour = "grey30"))
+
     fname <- file.path(out_dir,
                        paste0(safe_label, "_", strategy, "_", type_label, "_stockpile.png"))
     ggsave(fname, p, width = 10, height = 6, dpi = 150)

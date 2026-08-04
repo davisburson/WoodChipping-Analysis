@@ -6,7 +6,9 @@
 # output) tracks how the fleet-average hours per tonne changes over time as
 # fast combos are retired by blade/component depletion.
 #
-# DEPENDS ON: wood_gasification_model.R must be sourced first.
+# DEPENDS ON: wood_gasification_model_0721.R must be sourced first (uses its
+# build_combos(), OKABE_ITO, theme_chart(), scenario_subtitle(),
+# ramp_complete_month()).
 #
 # DEFINITIONS
 #   Manual hours:        steps where human muscular effort is the sole cutting
@@ -24,7 +26,7 @@
 #   5. plot_hours_over_time()        -- chart for point 3
 #
 # USAGE
-#   source("wood_gasification_model (8).R")
+#   source("wood_gasification_model_0721.R")
 #   source("labour_hours_model.R")
 #   dat <- load_data()
 #
@@ -257,7 +259,10 @@ compute_effective_hours_over_time <- function(sim_result, data) {
       .groups = "drop"
     ) %>%
     arrange(output_form, month)
-  
+
+  attr(results, "run_label")           <- sim_result$run_label[1]
+  attr(results, "strategy")            <- sim_result$strategy[1]
+  attr(results, "ramp_complete_month") <- ramp_complete_month(sim_result)
   results
 }
 
@@ -269,41 +274,51 @@ compute_effective_hours_over_time <- function(sim_result, data) {
 #   effective_hours_per_tonne.png  — realised hr/t (not FTE-convertible; this
 #                                    is a per-unit-output efficiency measure,
 #                                    not a headcount, so it stays in hours)
-# Both stack manual (orange) and tool-assisted (blue), faceted by output_form.
+# Both stack manual and tool-assisted bands (via geom_ribbon, stacked
+# explicitly so each band's vertical midpoint is known for direct labelling),
+# faceted by output_form; no legend.
 
-plot_hours_over_time <- function(eff_hrs, title = NULL, out_dir = ".") {
-  
-  if (is.null(title)) title <- "Operator demand over time"
-  
-  make_plot <- function(data_long, y_label, file_suffix, subtitle) {
-    p <- ggplot(data_long, aes(x = month, y = value, fill = type)) +
-      geom_area(alpha = 0.85, position = "stack") +
+plot_hours_over_time <- function(eff_hrs, out_dir = ".") {
+
+  subtitle <- scenario_subtitle(attr(eff_hrs, "run_label"), attr(eff_hrs, "strategy"))
+  x_max    <- attr(eff_hrs, "ramp_complete_month") %||% max(eff_hrs$month)
+
+  make_plot <- function(data_long, y_label, file_suffix) {
+
+    stacked <- data_long %>%
+      filter(month <= x_max) %>%
+      mutate(output_form = str_to_title(output_form)) %>%
+      arrange(output_form, month, type) %>%
+      group_by(output_form, month) %>%
+      mutate(ymax = cumsum(value), ymin = ymax - value) %>%
+      ungroup()
+
+    # Label each band at its vertical midpoint, at the last available month
+    # for that facet (a facet can run out of data early if every combo for
+    # that output_form has died).
+    end_labels <- stacked %>%
+      group_by(output_form) %>%
+      filter(month == max(month)) %>%
+      ungroup() %>%
+      mutate(y_mid = (ymin + ymax) / 2)
+
+    p <- ggplot(stacked, aes(x = month)) +
+      geom_ribbon(aes(ymin = ymin, ymax = ymax, fill = type), alpha = 0.85) +
+      geom_text_repel(
+        data = end_labels, aes(y = y_mid, label = type, colour = type),
+        hjust = 0, direction = "y", nudge_x = x_max * 0.02, force = 1,
+        fontface = "bold", size = 3.2, segment.size = 0.3, box.padding = 0.2, seed = 1
+      ) +
       facet_wrap(~ output_form, scales = "free_y", ncol = 1) +
-      scale_fill_manual(
-        values = c("Tool-assisted" = "#1565C0", "Manual" = "#E65100"),
-        name   = NULL
-      ) +
-      scale_x_continuous(
-        breaks = seq(0, max(data_long$month), by = 6), expand = c(0, 0)
-      ) +
-      scale_y_continuous(
-        labels = scales::label_comma(),
-        expand = expansion(mult = c(0, 0.08))
-      ) +
-      labs(
-        title    = paste0(title, "  \u2014  ", y_label),
-        subtitle = subtitle,
-        x = "Month", y = y_label
-      ) +
-      theme_minimal(base_size = 12) +
-      theme(
-        plot.title       = element_text(face = "bold", size = 14),
-        plot.subtitle    = element_text(colour = "grey40", size = 9),
-        panel.grid.minor = element_blank(),
-        legend.position  = "bottom",
-        strip.text       = element_text(face = "bold")
-      )
-    
+      scale_fill_manual(values = c("Tool-assisted" = OKABE_ITO[1], "Manual" = OKABE_ITO[2])) +
+      scale_colour_manual(values = c("Tool-assisted" = OKABE_ITO[1], "Manual" = OKABE_ITO[2])) +
+      scale_x_continuous(breaks = seq(0, x_max, by = 6),
+                        expand = expansion(mult = c(0, 0.1))) +
+      scale_y_continuous(labels = scales::label_comma(),
+                        expand = expansion(mult = c(0, 0.08))) +
+      labs(subtitle = subtitle, x = "Month", y = y_label) +
+      theme_chart()
+
     fname <- file.path(out_dir, paste0("effective_hours_", file_suffix, ".png"))
     ggsave(fname, p, width = 10, height = 6, dpi = 150)
     message("Saved: ", fname)
@@ -338,15 +353,8 @@ plot_hours_over_time <- function(eff_hrs, title = NULL, out_dir = ".") {
     type = factor(type, levels = c("Manual", "Tool-assisted")))
   
   paths <- list(
-    make_plot(long_fte, "Full-time-equivalent workers (40 hr/week)", "monthly",
-              paste0(
-                "Stacked: tool-assisted (blue) + manual (orange). FTE = operator-hours / ",
-                round(HOURS_PER_MONTH_PER_FTE, 1), " hr per month. ",
-                "Rising demand reflects ramp-up; a rising trend after ramp-up reflects ",
-                "retirement of faster combos as components deplete."
-              )),
-    make_plot(long_hpt, "Realised operator-hours per tonne", "per_tonne",
-              "Weighted by actual kg produced each month. Rising trend = faster combos being retired as components deplete.")
+    make_plot(long_fte, "Operator Demand (FTE)", "monthly"),
+    make_plot(long_hpt, "Realised Labour (hr/Tonne)", "per_tonne")
   )
   
   invisible(Filter(Negate(is.null), paths))
