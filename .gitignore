@@ -1,0 +1,17 @@
+# R session files
+.RData
+.Rhistory
+
+# Generated charts and design files (regenerate from the scripts)
+*.png
+*.pdf
+*.jpg
+*.svg
+*.ai
+
+# Personal notes and working folders
+userNotes.txt
+fleet_sources_v2/
+
+# Copyrighted source text (not redistributable)
+fleet_sources/chippers_paper.txt
