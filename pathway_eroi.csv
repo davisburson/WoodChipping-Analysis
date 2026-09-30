@@ -1,0 +1,7 @@
+"pathway_id","pathway_label","output_form","n_combos","best_eroi","best_eroi_combo","best_eroi_tools","best_n_manual","n_tied_best","worst_eroi","worst_eroi_combo","worst_eroi_tools","worst_n_manual","n_tied_worst","mean_eroi"
+"P2","Bucking into Discs, then Chopping","chunks",3,213.54,"P2_csp_hat","chainsaw_petrol|hatchet",1,1,141.21,"P2_csb_hat","chainsaw_battery|hatchet",1,1,169.733333333333
+"P3","Slabbing, then Finishing","chunks",18,64.4047404375363,"P3_csp_skl","chainsaw_petrol|skillsaw",0,1,4.27986550293318,"P3_csb_tbi","chainsaw_battery|tablesaw_industrial",0,1,18.4764238541426
+"P1a","Bucking, Splitting, then Cross-Cutting","chunks",36,44.2193091391367,"P1a_csp_axh_bwi","chainsaw_petrol|axe_and_hatchet|bandsaw_industrial",1,3,4.51205290855084,"P1a_csb_wsp_tbi","chainsaw_battery|woodsplitter|tablesaw_industrial",0,1,27.06180196452
+"P4","Slabbing, Splitting, then Cross-Cutting","chunks",9,39.316196834817,"P4_csp_axh_bwi","chainsaw_petrol|axe_and_hatchet|bandsaw_industrial",1,1,4.27986550293318,"P4_csb_axh_tbi","chainsaw_battery|axe_and_hatchet|tablesaw_industrial",1,1,21.2980052122602
+"P5","Chipping","chunks",1,28.24,"P5_wcp","woodchipper",0,1,28.24,"P5_wcp","woodchipper",0,1,28.24
+"P1b","Bucking, then Splitting","strips",12,926.71,"P1b_csc_axf","chainsaw_corded|axe_felling",1,3,302.272651119389,"P1b_csp_wsp","chainsaw_petrol|woodsplitter",0,1,739.454077443067
