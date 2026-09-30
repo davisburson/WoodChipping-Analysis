@@ -48,6 +48,10 @@ MAX_MONTHS            <- 120               # simulation horizon (120 = 10 years)
 HOURS_PER_MONTH       <- 300               # 10 hrs/day x 30 days
 PRODUCTION_MULTIPLIER <- 1.00              # monthly target = demand x this
 RAMP_DELAY_MONTHS     <- 2                 # months before any chunk demand begins
+FLOAT_TOL             <- 1e-9              # relative tolerance for "target met" checks --
+                                            # guards against double-precision rounding in
+                                            # the production loop's chained arithmetic
+                                            # tripping a false shortfall at exact equality
 
 # Okabe-Ito colourblind-safe palette, used throughout this project's charts.
 # The stock palette's pale yellow (#F0E442) is swapped for a darker
@@ -91,6 +95,18 @@ TOOL_SHORT_CODES <- c(
   woodchipper          = "wcp"
 )
 
+# Human-readable pathway descriptions, used for table/chart labelling. The
+# pathway_name column in the Pathways CSV holds only internal names ("one_a",
+# "two", ...) and is not read anywhere; these are the prose descriptions.
+PATHWAY_LABELS <- c(
+  P1a = "Bucking, Splitting, then Cross-Cutting",
+  P1b = "Bucking, then Splitting",
+  P2  = "Bucking into Discs, then Chopping",
+  P3  = "Slabbing, then Finishing",
+  P4  = "Slabbing, Splitting, then Cross-Cutting",
+  P5  = "Chipping"
+)
+
 # Sector display metadata: colours shared across all plot functions.
 # Deployment order within a run is determined at runtime by ramp slope
 # (trucks always first, then steepest slope); SECTOR_META only controls colours.
@@ -125,7 +141,12 @@ load_data <- function(data_dir = DATA_DIR) {
       pathway_id == "P4" & process == "crosscutting" ~ 3L,
       pathway_id == "P5"                             ~ 1L,
       TRUE                                           ~ step
-    ))
+    )) %>%
+    # eroi arrives as character because one cell in the source CSV carries a
+    # thousands separator ("1,281.24"). Strip it and coerce to numeric. Cells
+    # left blank (the axe/hatchet steps) become NA_real_, which eroi_model.R
+    # reads as "no powered energy input at this step".
+    mutate(eroi = as.numeric(str_remove_all(as.character(eroi), ",")))
   # P4 step numbers were missing in the source CSV and are inferred above.
   # P4 step 2 produces strips as an intermediate, but these are NOT heating fuel.
   
@@ -354,9 +375,10 @@ build_combos <- function(pathways) {
     step_frames <- lapply(steps, function(s) {
       pw %>%
         filter(step == s) %>%
-        select(tool_id, gross_kg_hr) %>%
+        select(tool_id, gross_kg_hr, eroi) %>%
         rename(!!paste0("tool_", s) := tool_id,
-               !!paste0("tput_", s) := gross_kg_hr)
+               !!paste0("tput_", s) := gross_kg_hr,
+               !!paste0("eroi_", s) := eroi)
     })
     
     combos_pw <- step_frames[[1]]
@@ -372,12 +394,16 @@ build_combos <- function(pathways) {
     
     tool_cols <- paste0("tool_", steps)
     tput_cols <- paste0("tput_", steps)
+    eroi_cols <- paste0("eroi_", steps)
     
     combos_pw %>%
       rowwise() %>%
       mutate(
         tool_ids         = paste(c_across(all_of(tool_cols)), collapse = "|"),
         step_tputs       = paste(round(c_across(all_of(tput_cols)), 2), collapse = "|"),
+        # Not rounded (unlike step_tputs) so eroi_model.R can round once at the
+        # end; NA steps render as the literal "NA", which as.numeric() reads back.
+        step_erois       = paste(c_across(all_of(eroi_cols)), collapse = "|"),
         bottleneck_kg_hr = min(c_across(all_of(tput_cols))),
         short_codes      = paste(TOOL_SHORT_CODES[c_across(all_of(tool_cols))],
                                  collapse = "_"),
@@ -387,7 +413,7 @@ build_combos <- function(pathways) {
       ) %>%
       ungroup() %>%
       select(global_combo_id, pathway_id, output_form,
-             tool_ids, step_tputs, bottleneck_kg_hr)
+             tool_ids, step_tputs, step_erois, bottleneck_kg_hr)
   })
   
   bind_rows(combo_list)
@@ -396,9 +422,19 @@ build_combos <- function(pathways) {
 # =============================================================================
 # 7. RANK COMBOS  (internal — called each combo selection within simulate())
 # =============================================================================
-# Filters to viable combos (every step's tool has tool_remaining_hrs() > 0,
-# i.e. every pool it depends on is non-empty) and sorts by strategy. Called
-# after every combo run so pool_state is current.
+# Filters to viable combos and sorts by strategy. Called after every combo run
+# so pool_state and tool_hours_used are current. A combo is viable only if,
+# for every step's tool: (a) tool_remaining_hrs() > 0 -- every pool it depends
+# on still has lifetime hours left (permanent, until "dead"); AND (b) the
+# tool's fleet hasn't already used its full hours_per_month budget THIS MONTH
+# (temporary -- resets to 0 every month, see simulate()'s tool_hours_used).
+# Without (b), a combo that can't singlehandedly cover a month's target would
+# get reselected again and again by the same still-top-ranked combo, each
+# pass allowing its fleet another full hours_per_month block on top of what
+# it already ran that month -- i.e. running a fleet for multiple *months'*
+# worth of hours crammed into one calendar month. (b) caps any one tool's
+# contribution at one hours_per_month block per month and forces the loop to
+# move on to the next-ranked combo for the remainder instead.
 #
 # min_remaining_life is in bottleneck-equivalent hours:
 #   remaining_hrs[step] * (bottleneck_kg_hr / step_tput)
@@ -417,15 +453,17 @@ build_combos <- function(pathways) {
 # the woodsplitter purely by chance), while chain_preserving_labour_first
 # breaks it deliberately by total_hr_per_tonne instead.
 
-rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strategy) {
+rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strategy,
+                        tool_hours_used, hours_per_month) {
   combo_scores <- combos %>%
     rowwise() %>%
     mutate(
       viable = {
-        ids       <- str_split(tool_ids, "\\|")[[1]]
-        remaining <- vapply(ids, tool_remaining_hrs, numeric(1),
-                             pool_state = pool_state, tool_pool_map = tool_pool_map)
-        all(remaining > 0)
+        ids               <- str_split(tool_ids, "\\|")[[1]]
+        remaining         <- vapply(ids, tool_remaining_hrs, numeric(1),
+                                     pool_state = pool_state, tool_pool_map = tool_pool_map)
+        monthly_remaining <- hours_per_month * installed_base[ids] - tool_hours_used[ids]
+        all(remaining > 0) && all(monthly_remaining > 0)
       },
       # Fleet throughput: bottleneck is the step with the lowest
       # (per-unit throughput * installed_base).  This correctly accounts for
@@ -584,6 +622,20 @@ rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strat
 #                                component pool itself (start-of-month
 #                                snapshot). One column per unique component
 #                                name; see build_component_pools().
+#   hours_used_<tool_id>      — that tool's total fleet-hours actually run
+#                                THIS month, pooled across every pathway that
+#                                used it (end-of-month tally, resets to 0
+#                                every month). Should never exceed
+#                                hours_per_month * installed_base_med for that
+#                                tool_id -- see tool_hours_used in the monthly
+#                                loop and the viability check in rank_combos().
+#   hours_used_path_<pathway_id>__<tool_id> — the same tool's fleet-hours
+#                                this month, broken out by which pathway's
+#                                combo consumed them. Sums back to
+#                                hours_used_<tool_id> across every pathway
+#                                that used that tool_id this month -- a
+#                                breakdown of the one shared pool above, not
+#                                a separate budget per pathway.
 #
 # The resolved sector_ramps tibble is attached as attr(result, "sector_ramps").
 
@@ -628,7 +680,16 @@ simulate <- function(sectors,
   combos         <- build_combos(data$pathways)
   pool_state     <- setNames(pools$remaining_pool_hrs, pools$component)
   installed_base <- data$tools %>% distinct(tool_id, installed_base_med) %>% deframe()
-  
+
+  # Every (pathway_id, tool_id) pair a tool_id can be selected under -- a tool
+  # shared across pathways (e.g. chainsaw_battery in P1a/P1b/P2/P4) gets one
+  # slot per pathway here, purely so usage can be *attributed* by pathway for
+  # reporting. The cap itself is still enforced once per tool_id, pooled
+  # across all of them (tool_hours_used below) -- these per-pathway slots are
+  # a breakdown of that single pool, not additional independent budget.
+  tool_pathway_pairs <- data$pathways %>% distinct(pathway_id, tool_id)
+  tool_pathway_keys  <- paste(tool_pathway_pairs$pathway_id, tool_pathway_pairs$tool_id, sep = "__")
+
   stockpile_chunks <- 0
   stockpile_strips <- 0
   results          <- vector("list", max_months)
@@ -697,7 +758,18 @@ simulate <- function(sectors,
     produced_strips <- 0
     combo_states    <- setNames(rep("idle", nrow(combos)), combos$global_combo_id)
     combo_kg        <- setNames(rep(0,      nrow(combos)), combos$global_combo_id)
-    
+
+    # Fleet-hours each tool has used so far THIS month, shared across the
+    # chunks and strips loops below (same physical fleet either way). Resets
+    # to 0 every month -- unlike pool_state, this is not a lifetime tally.
+    tool_hours_used <- setNames(rep(0, length(installed_base)), names(installed_base))
+
+    # Same tally, broken down by which pathway's combo the hours came from --
+    # for reporting only (see tool_pathway_keys above). Entries for the same
+    # tool_id under different pathways sum back to tool_hours_used[tid]; they
+    # are shares of that one pool, not separate budgets.
+    tool_pathway_hours_used <- setNames(rep(0, length(tool_pathway_keys)), tool_pathway_keys)
+
     # ---- 5. Production loop (chunks then strips) ---------------------------
     
     for (output_type in c("chunks", "strips")) {
@@ -705,7 +777,8 @@ simulate <- function(sectors,
       if (target_remaining <= 0) next
       
       while (target_remaining > 0) {
-        ranked <- rank_combos(combos, pool_state, tool_pool_map, installed_base, strategy) %>%
+        ranked <- rank_combos(combos, pool_state, tool_pool_map, installed_base, strategy,
+                              tool_hours_used, hours_per_month) %>%
           filter(output_form == output_type)
         if (nrow(ranked) == 0) break
 
@@ -721,12 +794,18 @@ simulate <- function(sectors,
         ideal_fleet_hrs <- (target_remaining / fleet_tputs) *
           installed_base[tool_ids_vec]
 
+        # Each step's ceiling is capped by whichever binds tighter: hours left
+        # in this tool's hours_per_month budget for the month (see rank_combos()
+        # comment above), or hours left in the pool(s) it depends on.
+        monthly_hrs_remaining <- hours_per_month * installed_base[tool_ids_vec] -
+          tool_hours_used[tool_ids_vec]
+
         step_ceilings <- pmin(
-          hours_per_month * installed_base[tool_ids_vec],
+          monthly_hrs_remaining,
           vapply(tool_ids_vec, tool_remaining_hrs, numeric(1),
                  pool_state = pool_state, tool_pool_map = tool_pool_map)
         )
-        
+
         max_ratio <- max(ideal_fleet_hrs / step_ceilings)
         
         if (max_ratio <= 1) {
@@ -741,13 +820,19 @@ simulate <- function(sectors,
         
         kg_this_combo <- max(0, min(kg_this_combo, target_remaining))
         
+        pathway_tool_key <- paste(combo$pathway_id, tool_ids_vec, sep = "__")
+
         for (i in seq_along(tool_ids_vec)) {
           tid   <- tool_ids_vec[i]
           comps <- tool_pool_map[[tid]]
           # Every component a tool depends on wears simultaneously when the
           # tool runs -- including shared pools also drawn on by other
           # tool_ids, which is exactly the point of pooling them.
-          pool_state[comps] <- pmax(0, pool_state[comps] - actual_fleet_hrs[i])
+          pool_state[comps]      <- pmax(0, pool_state[comps] - actual_fleet_hrs[i])
+          tool_hours_used[tid]   <- tool_hours_used[tid] + actual_fleet_hrs[i]
+
+          key <- pathway_tool_key[i]
+          tool_pathway_hours_used[key] <- tool_pathway_hours_used[key] + actual_fleet_hrs[i]
         }
         
         if (output_type == "chunks") produced_chunks <- produced_chunks + kg_this_combo
@@ -786,9 +871,14 @@ simulate <- function(sectors,
     
     # ---- 8. Production sufficient? -----------------------------------------
     
+    # FLOAT_TOL guards against double-precision rounding in the chained
+    # multiply/divide/subtract arithmetic above (a handful of ULPs on a ~1e11+
+    # magnitude value) tripping a false "insufficient" a hair below exact
+    # equality, when production actually met (or is meant to be read as
+    # having met) demand.
     production_sufficient <-
-      (stockpile_chunks_som + produced_chunks >= monthly_demand_chunks) &&
-      (stockpile_strips_som  + produced_strips  >= monthly_demand_strips)
+      (stockpile_chunks_som + produced_chunks >= monthly_demand_chunks * (1 - FLOAT_TOL)) &&
+      (stockpile_strips_som  + produced_strips  >= monthly_demand_strips  * (1 - FLOAT_TOL))
     
     # ---- 9. Assemble audit row ---------------------------------------------
 
@@ -815,7 +905,9 @@ simulate <- function(sectors,
       as_tibble(as.list(combo_states)) %>% rename_with(~ paste0("state_", .x)),
       as_tibble(as.list(combo_kg))     %>% rename_with(~ paste0("kg_",    .x)),
       as_tibble(as.list(tool_remaining_som)) %>% rename_with(~ paste0("remaining_hrs_", .x)),
-      as_tibble(as.list(pool_state_som))     %>% rename_with(~ paste0("remaining_hrs_pool_", .x))
+      as_tibble(as.list(pool_state_som))     %>% rename_with(~ paste0("remaining_hrs_pool_", .x)),
+      as_tibble(as.list(tool_hours_used))    %>% rename_with(~ paste0("hours_used_", .x)),
+      as_tibble(as.list(tool_pathway_hours_used)) %>% rename_with(~ paste0("hours_used_path_", .x))
     )
   }
   

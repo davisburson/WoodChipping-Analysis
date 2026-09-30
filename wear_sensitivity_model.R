@@ -1,7 +1,7 @@
 # =============================================================================
 # Component Wear & Life-Sensitivity Model — companion to wood_gasification_model_0721.R
 # =============================================================================
-# Two questions this script answers, both driven off data the primary model
+# Three questions this script answers, all driven off data the primary model
 # already computes (or can compute with a scaled copy of the Tools CSV):
 #
 #   1. How do individual wearable components (not just each tool's binding
@@ -10,6 +10,10 @@
 #   2. How sensitive is "how long the tool stock lasts" (first month
 #      production_sufficient == FALSE) to the component_life_hrs estimates
 #      in the Tools CSV, which are estimates rather than measured values?
+#   3. Is any tool's monthly fleet-hours cap (hours_per_month *
+#      installed_base_med) actually being respected? A validation check on
+#      simulate()'s hours_used_<tool_id> columns, not a wear/sensitivity
+#      question, but it lives here since it reads the same simulate() output.
 #
 # DEPENDS ON: wood_gasification_model_0721.R must be sourced first (uses its
 # build_combos(), simulate(), HOURS_PER_MONTH, MAX_MONTHS, OKABE_ITO,
@@ -39,6 +43,10 @@
 #   6. run_life_sensitivity_sweep()        -- reruns simulate() across a
 #                                              range of life multipliers
 #   7. plot_life_sensitivity_sweep()
+#   8. summarise_tool_hours_monthly()      -- per-(pathway,tool) monthly
+#                                              fleet-hours used vs. capacity,
+#                                              straight from simulate()'s
+#                                              hours_used_<tool_id> columns
 #
 # USAGE
 #   source("wood_gasification_model_0721.R")
@@ -379,6 +387,79 @@ plot_life_sensitivity_sweep <- function(sweep_df, out_dir = ".") {
   ggsave(fname, p, width = 9, height = 6, dpi = 150)
   message("Saved: ", fname)
   fname
+}
+
+# =============================================================================
+# 8. SUMMARISE TOOL HOURS MONTHLY
+# =============================================================================
+# Validation check for the monthly fleet-hours cap added to rank_combos()/
+# simulate() (see tool_hours_used and the "Fixed" entry in CHANGELOG.md).
+#
+# A tool_id shared across pathways (e.g. chainsaw_battery appears in
+# P1a/P1b/P2/P4) has exactly ONE hours_per_month budget, pooled across every
+# pathway that draws on it that month -- NOT one budget per pathway. Earlier
+# versions of this report joined the pooled hours_used_<tool_id> total onto
+# every pathway that *could* use that tool_id, which repeated the identical
+# number/percentage on each of that tool's rows -- correct (it's genuinely
+# one shared total, so P1a using 60% of it and P1b using 37% of it both
+# leave the shared pool at 97%, not 194%), but easy to misread as if each
+# pathway independently used that percentage. This version instead reads
+# simulate()'s hours_used_path_<pathway>__<tool_id> columns, which break the
+# pooled total down by which pathway's combo actually consumed each hour, so
+# hours_used_this_pathway sums back to hours_used_total across the pathways
+# that used that tool_id in a given month -- rather than repeating it.
+#
+# hours_cap = hours_per_month * installed_base_med is still one figure per
+# tool_id (there's only one physical fleet), and pct_of_cap is checked
+# against hours_used_total, not the per-pathway share -- that total is the
+# real constraint. over_cap should always be FALSE; if not, the monthly cap
+# isn't being enforced.
+#
+# Returns a long tibble: month, pathway_id, tool_id, tool_name,
+# hours_used_this_pathway, hours_used_total, hours_cap, pct_of_cap,
+# pct_from_pathway (this pathway's share of the tool's total usage that
+# month), over_cap.
+
+summarise_tool_hours_monthly <- function(sim_result, data, hours_per_month = HOURS_PER_MONTH) {
+
+  all_hours_cols <- names(sim_result) %>% keep(~ str_starts(.x, "hours_used_"))
+  path_cols      <- all_hours_cols %>% keep(~ str_starts(.x, "hours_used_path_"))
+  total_cols     <- setdiff(all_hours_cols, path_cols)
+
+  if (length(path_cols) == 0 || length(total_cols) == 0)
+    stop("sim_result is missing hours_used_<tool_id> and/or ",
+         "hours_used_path_<pathway>__<tool_id> columns -- it was likely computed ",
+         "by an older simulate() from before that tracking was added. Re-run ",
+         "simulate() with the current wood_gasification_model_0721.R and pass ",
+         "that result in.")
+
+  hours_by_pathway <- sim_result %>%
+    select(month, all_of(path_cols)) %>%
+    pivot_longer(-month, names_to = "key", values_to = "hours_used_this_pathway") %>%
+    mutate(key = str_remove(key, "^hours_used_path_")) %>%
+    separate(key, into = c("pathway_id", "tool_id"), sep = "__")
+
+  hours_total <- sim_result %>%
+    select(month, all_of(total_cols)) %>%
+    pivot_longer(-month, names_to = "tool_id", values_to = "hours_used_total") %>%
+    mutate(tool_id = str_remove(tool_id, "^hours_used_"))
+
+  tool_meta <- data$tools %>% distinct(tool_id, tool_name, installed_base_med)
+
+  hours_by_pathway %>%
+    left_join(hours_total, by = c("month", "tool_id")) %>%
+    left_join(tool_meta, by = "tool_id") %>%
+    mutate(
+      hours_cap        = hours_per_month * installed_base_med,
+      pct_of_cap       = hours_used_total / hours_cap,
+      pct_from_pathway = if_else(hours_used_total > 0,
+                                 hours_used_this_pathway / hours_used_total, 0),
+      over_cap         = hours_used_total > hours_cap
+    ) %>%
+    select(month, pathway_id, tool_id, tool_name,
+           hours_used_this_pathway, hours_used_total, hours_cap,
+           pct_of_cap, pct_from_pathway, over_cap) %>%
+    arrange(month, tool_id, pathway_id)
 }
 
 # =============================================================================

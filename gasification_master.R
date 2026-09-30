@@ -1,4 +1,5 @@
 ### Master Wood gasification script
+setwd("C:/Users/BursonTimothyD/Desktop/R/Woodchipping")
 
 scenario_sectors = c(transport    = "food_transport",
                      farm_gate    = "farm_gate",
@@ -34,7 +35,16 @@ source("wood_gasification_model_0721.R")
       # Point 3 — effective hr/t over time (requires a simulate() result)
       eff_hrs <- compute_effective_hours_over_time(result, dat)
       plot_hours_over_time(eff_hrs)
- 
+
+###--- Part 2b: Determine energy costs (EROI)
+
+   source("eroi_model.R")
+      combo_eroi   <- compute_combo_eroi(dat)
+      pathway_eroi <- summarise_pathway_eroi(combo_eroi)
+      print(pathway_eroi)
+      write.csv(combo_eroi,   "combo_eroi.csv",   row.names = FALSE)
+      write.csv(pathway_eroi, "pathway_eroi.csv", row.names = FALSE)
+
 ###--- Part 3: Compute tool wearing     
       source("wear_sensitivity_model.R")
          wear_df <- compute_component_wear_over_time(result, dat)
@@ -49,3 +59,35 @@ source("wood_gasification_model_0721.R")
            strategy = scenario_strategy
          )
          plot_life_sensitivity_sweep(sweep_df)
+
+         
+### --- Sanity Checks
+report <- summarise_tool_hours_monthly(result, dat) %>%
+  filter(hours_used_this_pathway !=0)
+print(report %>% filter(over_cap))   # should return zero rows
+write.csv(report, "tool_hours_monthly.csv", row.names = FALSE)
+
+## Inspection Helper
+result_trim<- filter(result, production_sufficient == TRUE)
+
+## Wood chunks and sawdust volume
+V_chunk <- 0.05^3 #m^3 /chunk
+Density <- 480 #kg/m^3
+M_chunk <- Density*V_chunk #kg/chunk
+
+cum_Production <- sum(result_trim$kg_produced_chunks)
+cum_chunks <- cum_Production/M_chunk
+w_kerf <- seq(from=0.001, to=.015, by = 0.001)
+V_sawdust <- cum_chunks*6*0.05^2*w_kerf/2
+M_sawdust <- V_sawdust * Density
+
+sawdustFrame<- data.frame(kerfWidth<- w_kerf,
+                          sawdustMass<- M_sawdust)
+
+sawdust_ratio <- M_sawdust / cum_Production
+
+per_chunk_sawdust <- 6*0.05^2*w_kerf/2
+
+sawdust_V_ratio <- per_chunk_sawdust / V_chunk
+
+ggplot(data = sawdustFrame, aes(x = kerfWidth, y=sawdustMass))+geom_line()
