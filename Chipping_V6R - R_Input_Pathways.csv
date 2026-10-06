@@ -1,0 +1,32 @@
+pathway_id,pathway_name,step,tool_id,tool_name,process,gross_kg_hr,eroi,output_form,labour_hours_per_tonne
+P1,"Ringing, splitting, crosscutting",1,chainsaw_petrol,Petrol Chainsaw,ringing,1898.163281,761.0741151,rings,0.5275181915
+P1,"Ringing, splitting, crosscutting",1,chainsaw_battery,Battery Chainsaw,ringing,2001.69946,765.0940157,rings,0.50022931
+P1,"Ringing, splitting, crosscutting",1,chainsaw_corded,Corded Chainsaw,ringing,1668.082883,836.8215797,rings,0.600207842
+P1,"Ringing, splitting, crosscutting",2,axe_splitting,Splitting Axe,splitting,157.5027324,,strips,6.349096201
+P1,"Ringing, splitting, crosscutting",2,axe_felling,Felling Axe,splitting,250.9714756,,strips,3.984516558
+P1,"Ringing, splitting, crosscutting",2,axe_and_hatchet,Hatchet and Felling Axe,splitting,245.1349296,,strips,4.079386001
+P1,"Ringing, splitting, crosscutting",2,woodsplitter,Wood Splitter,splitting,608.1689938,25.8341163,strips,1.710490336
+P1,"Ringing, splitting, crosscutting",3,bandsaw_industrial,Industrial Bandsaw,crosscutting,105.1193723,41.36069418,chunks,9.748693877
+P1,"Ringing, splitting, crosscutting",3,dropsaw,Drop Saw,crosscutting,57.69575263,32.16003989,chunks,17.88853318
+P1,"Ringing, splitting, crosscutting",3,tablesaw_industrial,Industrial Tablesaw,crosscutting,51.52303248,4.137236969,chunks,25.5953844
+P2,Discing then splitting,1,chainsaw_petrol,Petrol Chainsaw,discing,316.3605469,126.8456859,discs,3.186068079
+P2,Discing then splitting,1,chainsaw_battery,Battery Chainsaw,discing,333.6165766,127.5156693,discs,3.021145321
+P2,Discing then splitting,1,chainsaw_corded,Corded Chainsaw,discing,278.0138139,139.4702633,discs,3.622919858
+P2,Discing then splitting,2,hatchet,Hatchet,chopping,85.60762172,,chunks,11.68120291
+P3,Slabbing then finishing,1,chainsaw_petrol,Petrol Chainsaw,slabbing,411.4389873,164.9676644,slabs,2.445317032
+P3,Slabbing then finishing,1,chainsaw_battery,Battery Chainsaw,slabbing,154.2857143,58.97142857,slabs,6.593286238
+P3,Slabbing then finishing,1,chainsaw_corded,Corded Chainsaw,slabbing,180.0000001,90.30000003,slabs,5.617767822
+P3,Slabbing then finishing,2,bandsaw_residential,Residential Bandsaw,finishing,17.15290303,20.24715221,chunks,61.32814581
+P3,Slabbing then finishing,2,bandsaw_industrial,Industrial Bandsaw,finishing,43.85604512,17.25577723,chunks,24.2045672
+P3,Slabbing then finishing,2,tablesaw_residential,Residential Tablesaw,finishing,32.46261928,9.579655297,chunks,34.39509269
+P3,Slabbing then finishing,2,tablesaw_industrial,Industrial Tablesaw,finishing,51.48468195,4.134157468,chunks,25.62053343
+P3,Slabbing then finishing,2,skillsaw,Skillsaw,finishing,98.09901179,75.71231423,chunks,10.33022307
+P3,Slabbing then finishing,2,dropsaw,Drop Saw,finishing,24.17398605,13.47475889,chunks,44.68282012
+P4,"Slabbing, ripping, crosscutting",1,chainsaw_petrol,Petrol Chainsaw,slabbing,411.4389873,164.9676644,slabs,2.445317032
+P4,"Slabbing, ripping, crosscutting",1,chainsaw_battery,Battery Chainsaw,slabbing,154.2857143,58.97142857,slabs,6.593286238
+P4,"Slabbing, ripping, crosscutting",1,chainsaw_corded,Corded Chainsaw,slabbing,180.0000001,90.30000003,slabs,5.617767822
+P4,"Slabbing, ripping, crosscutting",2,axe_and_hatchet,Hatchet and Felling Axe,ripping,280.2810543,,strips,3.56784729
+P4,"Slabbing, ripping, crosscutting",3,bandsaw_industrial,Industrial Bandsaw,crosscutting,105.1193723,41.36069418,chunks,9.748693877
+P4,"Slabbing, ripping, crosscutting",3,dropsaw,Drop Saw,crosscutting,57.69575263,32.16003989,chunks,17.88853318
+P4,"Slabbing, ripping, crosscutting",3,tablesaw_industrial,Industrial Tablesaw,crosscutting,51.52303248,4.137236969,chunks,25.5953844
+P5,Direct chipping,1,woodchipper,Wood Chipper,chipping,27673.82037,68.71014945,chunks,0.03666891023

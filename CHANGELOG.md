@@ -4,6 +4,82 @@ Dated log of substantive changes to the model and scripts. `CLAUDE.md` documents
 current state; this file documents *why* something changed and what its
 numeric impact was.
 
+Reference run below = 5-sector scenario (`food_transport`, `farm_gate`,
+`electricity_5`, `water`, `heat`); "CPLF" = `chain_preserving_labour_first`,
+"LHF" = `labour_hours_first`.
+
+## 2026-10-06
+
+### Added
+- **Fleet attrition** (`wood_gasification_model_0721.R`, new section 4b; `simulate(attrition = TRUE)` is now the default). Until now every tool fleet stayed at `installed_base_med` for the whole run: each component was one global pool of hours, and fleet size only entered as the monthly cap `300 h x installed_base`. The new engine (`make_fleet_engine()`) works as follows:
+  - **Health cells.** Fitted parts are tracked per (tool, component) in `N_BINS` = 50 health cells. Day-0 parts are spread evenly, so average health is exactly 0.5 = workbook P29, and day-0 hours equal the workbook's "installed x wear state".
+  - **Even wear.** Hours are spread evenly over a type's active units, so a type's parts wear in lockstep. Ageing is an exact cohort shift, run event by event up to each part failure.
+  - **When a part fails:** fit a spare (salvaged part-worn ones first); else, with `cannibalize = TRUE` (`CANNIBALIZE`), strip the part off a tool of another type sharing the pool, least-used type first, and that donor leaves the fleet; else the unit itself leaves the fleet.
+  - **Salvage.** A unit that leaves returns its other fitted parts to the spare pools with their remaining life intact.
+  - **Batteries.** Packs are shared among the battery saws and wear one pack-hour per saw-hour. Charging caps the share of time a saw can run: `duty = min(1, packs x r / ((r + c) x saws), chargers_per_tool x r / c)`.
+  - **Consumables.** Two-stroke oil running out stops every petrol saw.
+  - **Asserts, every month:** hours are conserved (fitted + spare + worn away = day 0) and fitted-part counts match fleet counts.
+
+  The old model stays available as `make_pooled_engine()` (`attrition = FALSE`); both run through the identical production loop via one engine interface. New audit columns: `n_active_`, `capacity_hrs_`, `duty_`, `spare_units_`, `stranded_hrs_`.
+
+  **Impact** (V6R inputs, knife fix applied):
+  - **Stripping idle tools allowed (the default):** first shortfall is unchanged at month 61 (CPLF) and 55 (LHF). Cumulative labour is unchanged (14.24 / 13.13 hr/t chunks), and so is every pathway's last viable month. The two engines' monthly kg differ in 2 months only, by at most 2% of one combo's output. The reason: salvage plus stripping keep component-hours as fungible as the pooled model. A fleet only shrinks once its spares and the donor tools sharing them are used up, which is when the pooled model retires it anyway, and no tool runs into its shrinking capacity. Peak capacity use rises for the dropsaw (16% to 34%) and woodsplitter (15% to 25%), but nothing new reaches 100%.
+  - **Strict rule** (`cannibalize = FALSE`; parts move only when their own tool leaves): first shortfall comes at month 58 (CPLF) and 53 (LHF). P1/P4 crosscutting dies at month 13 instead of 29, because industrial bandsaws and tablesaws can no longer reach the motors and blades fitted to residential ones.
+  - **10% electricity demand:** month 47 / 43 under both engines.
+  - **Bin count:** 25 / 50 / 100 bins all give month 61.
+  - **Fleet trajectories (CPLF):**
+    - Chipper, splitter, dropsaw and tablesaws are gone by months 7–19.
+    - Industrial and residential bandsaws are gone by month 31. Residential bandsaws are stripped to keep industrial ones running.
+    - Skillsaws shrink steadily from month 14 and are gone by month 42.
+    - Petrol saws go by month 57, corded by 58 and battery by 62.
+- **Battery charging inputs**: `battery_runtime_hr` (Lifetimes L31), `battery_charge_hr` and `battery_chargers_per_tool` (new placeholders: 1 h, 1 charger). With the placeholders, battery saws can run 23% of the time (charger-limited). That is not binding in the reference run: battery saws peak at 17% of the reduced capacity.
+- `wear_sensitivity_model.R`:
+  - `plot_fleet_attrition()` (`fleet_attrition.png`, one panel per tool);
+  - `compare_runs()` (one-row-per-run summary: first shortfall, last viable month per pathway, hr/t and peak FTE);
+  - `scale_spares()`;
+  - `run_life_sensitivity_sweep()` gains `scale_fn` and passes extra arguments through to `simulate()`.
+- `gasification_master.R` Part 3b: the fleet-attrition chart, plus `run_comparison.csv` comparing attrition, constant fleet and no stripping.
+- `tests/test_fleet_engine.R`: 11 hand-checkable cases covering the fleet engine:
+  - exact hours with and without spares;
+  - gradual shrinking;
+  - the monthly cap;
+  - salvage;
+  - stripping;
+  - knife sets;
+  - battery duty and pack exhaustion;
+  - oil stock-out;
+  - bin-count invariance.
+
+### Changed
+- **Inputs are now the V6R exports** (`Chipping_V6R - R_Input_*.csv`, set by `INPUT_FILE_PREFIX`; `load_data(prefix = "Chipping V6 - ")` still reads the old files).
+  - V6R merged P1a/P1b into one P1 that ends in chunks, which left no pathway producing strips: heat demand would have failed from month 1. `load_data()` therefore rebuilds **P1b as P1's first two steps** (`STRIP_PATHWAYS`). That keeps 79 combos.
+  - The V6R Tools CSV gains four columns: `units_per_tool`, `spare_units`, `non_binding`, `wear_applies`. `load_data()` cross-checks them against `total_stock_units`.
+  - The Global Parameters CSV gains four rows: `wear_state_installed` plus the three battery inputs.
+  - `load_data()` also now strips thousands separators from any numeric column, stops on non-numeric Tools values such as `#REF!`, and patches P4/P5 step numbers only where they are blank.
+  - Impact, old engine: V6 to V6R moves first shortfall from 26 to 62 (CPLF) and from 24 to 56 (LHF). Almost all of this is **demand**: V6R chunk demand is 25–32% of V6's in every scenario, while strips (heat) are unchanged. The cause is the workbook's cold gas efficiency moving from an implied 19.2% to 68% (V6R Parameters P21/P24), partly offset by wood LHV falling from 16 to 14.45 MJ/kg.
+  - Swapping one V6R input file at a time into the V6 set (old engine, CPLF / LHF):
+
+    | Swapped in | CPLF | LHF |
+    |---|---|---|
+    | Scenarios only | 51 | 45 |
+    | Tools (stock, lives) only | 29 | 27 |
+    | Pathways or global parameters only | 26 | 24 (unchanged) |
+    | Everything except scenarios | 30 | 28 |
+
+  - Cold gas efficiency is still listed as "decision owed by the team" #3 in the V6R README and as OPEN in Changelog A9, so the headline rests mainly on that open decision.
+- **`rank_combos()` vectorised** (`build_combo_matrices()`, `dead_combos()`). The new signature takes per-tool vectors (hours left, monthly hours left, units in service) from the engine. Results are byte-identical to the previous code on V6 inputs (all four strategies, `identical()`), and runs drop from about 9 s to 2.5 s.
+- The production loop's kg formula is simplified to `target / max(1, max_ratio)`. It is algebraically identical, and no longer divides by fleet size, which would give NaN for an empty fleet. On V6 inputs, results match the old ones to 1e-8.
+- `summarise_tool_hours_monthly()` reads the cap from `capacity_hrs_` (start-of-month units x duty x hours).
+- `compute_component_wear_over_time()` measures remaining fraction against each pool's day-0 hours.
+- **Chart x-axes.** The component-wear, combo-survival and effective-labour-hours charts now run to first shortfall + 5 months (`analysis_end_month()`, never earlier than ramp completion), the rule the production chart already used. Previously they stopped at ramp completion + 10, about month 25. With V6R the stock lasts about 5 years, so the old cut-off hid almost all of the wear. The demand-ramp chart is unchanged.
+
+### Fixed
+- **Chipper knife life was doubled.** Each chipper runs 2 knives (SpareParts E61), but the pool lost 1 knife-hour per chipper-hour. Wear parts are now consumed in sets of `units_per_tool`, in both engines; batteries are exempt, since their `units_per_tool` is packs owned. Impact on V6R: first shortfall moves from 62 to 61 (CPLF) and 56 to 55 (LHF), and P5 is dead by month 5 instead of 7.
+
+### Data issues noted, not fixed
+- **Labour is per gross tonne in R but per net tonne in the workbook.** The V6R `labour_hours_per_tonne` equals `1000 / (gross_kg_hr x (1 - 1/eroi))` exactly, i.e. it deducts the tool's own fuel use. The R model counts output and labour in gross kg, and never deducts self-consumption from production. The gap is 0.1% for chainsaw bucking, 3–8% for most saws, and 32% for the industrial tablesaw (EROI 4.1). `load_data()` confirms the export matches the net formula; the model does not use the column.
+- **SpareParts Section C** (tool summary) computes `MIN()` over an empty column K, so every effective life reads 0. Nothing downstream uses it.
+
 ## 2026-08-18
 
 ### Added

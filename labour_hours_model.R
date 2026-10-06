@@ -262,7 +262,7 @@ compute_effective_hours_over_time <- function(sim_result, data) {
 
   attr(results, "run_label")           <- sim_result$run_label[1]
   attr(results, "strategy")            <- sim_result$strategy[1]
-  attr(results, "ramp_complete_month") <- ramp_complete_month(sim_result)
+  attr(results, "x_end_month")         <- analysis_end_month(sim_result)
   results
 }
 
@@ -281,7 +281,7 @@ compute_effective_hours_over_time <- function(sim_result, data) {
 plot_hours_over_time <- function(eff_hrs, out_dir = ".") {
 
   subtitle <- scenario_subtitle(attr(eff_hrs, "run_label"), attr(eff_hrs, "strategy"))
-  x_max    <- attr(eff_hrs, "ramp_complete_month") %||% max(eff_hrs$month)
+  x_max    <- attr(eff_hrs, "x_end_month") %||% max(eff_hrs$month)
 
   make_plot <- function(data_long, y_label, file_suffix) {
 

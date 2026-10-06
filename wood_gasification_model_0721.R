@@ -25,9 +25,14 @@
 #   2. load_data()
 #   3. compute_sector_ramps()   -- internal, called by simulate()
 #   4. build_tool_capacity()    -- internal, T0 per-tool diagnostic only
-#   5. build_component_pools()  -- internal, called by simulate() (shared-
-#                                  component stock ledger; see note below)
+#   5. build_component_pools()  -- internal, the pooled engine's shared-
+#                                  component stock ledger (see note below)
+#  5b. fleet state              -- the two stock engines simulate() drives:
+#                                  make_fleet_engine() (fleet attrition,
+#                                  default) and make_pooled_engine()
 #   6. build_combos()           -- internal, called by simulate()
+#                                  (+ build_combo_matrices(), the per-step
+#                                  views rank_combos() works on)
 #   7. rank_combos()            -- internal, called each combo selection
 #   8. simulate()               -- main entry point
 #   9. shared plotting helpers  -- palette/theme/subtitle/x-axis truncation,
@@ -44,6 +49,9 @@ library(ggrepel)
 # =============================================================================
 
 DATA_DIR              <- "."               # folder containing the four CSVs
+INPUT_FILE_PREFIX     <- "Chipping_V6R - "  # CSV names = prefix + "R_Input_<Tab>.csv" (the
+                                            # names Google Sheets gives per-tab CSV downloads);
+                                            # "Chipping V6 - " reads the older V6 exports
 MAX_MONTHS            <- 120               # simulation horizon (120 = 10 years)
 HOURS_PER_MONTH       <- 300               # 10 hrs/day x 30 days
 PRODUCTION_MULTIPLIER <- 1.00              # monthly target = demand x this
@@ -52,6 +60,17 @@ FLOAT_TOL             <- 1e-9              # relative tolerance for "target met"
                                             # guards against double-precision rounding in
                                             # the production loop's chained arithmetic
                                             # tripping a false shortfall at exact equality
+
+# Fleet attrition (see section 4b). simulate(attrition = TRUE) tracks every
+# tool fleet shrinking as parts wear out and spares run dry; attrition = FALSE
+# runs the original pooled-hours model with constant fleets.
+ATTRITION             <- TRUE
+N_BINS                <- 50                # health cells per component (resolution of
+                                            # the wear profile; 25-100 give the same results)
+CANNIBALIZE           <- TRUE              # when a shared spare pool is empty, a tool may
+                                            # take the part off a tool of another type
+                                            # sharing it (the donor leaves the fleet)
+BATTERY_COMPONENTS    <- "battery"         # components treated as shared, charge-limited packs
 
 # Okabe-Ito colourblind-safe palette, used throughout this project's charts.
 # The stock palette's pale yellow (#F0E442) is swapped for a darker
@@ -96,9 +115,11 @@ TOOL_SHORT_CODES <- c(
 )
 
 # Human-readable pathway descriptions, used for table/chart labelling. The
-# pathway_name column in the Pathways CSV holds only internal names ("one_a",
-# "two", ...) and is not read anywhere; these are the prose descriptions.
+# pathway_name column in the Pathways CSV is not read anywhere; these are the
+# prose descriptions. V6R merged the old P1a/P1b into one P1 (P1a/P1b kept
+# here so the older V6 inputs still label correctly).
 PATHWAY_LABELS <- c(
+  P1  = "Ringing, Splitting, then Cross-Cutting",
   P1a = "Bucking, Splitting, then Cross-Cutting",
   P1b = "Bucking, then Splitting",
   P2  = "Bucking into Discs, then Chopping",
@@ -106,6 +127,13 @@ PATHWAY_LABELS <- c(
   P4  = "Slabbing, Splitting, then Cross-Cutting",
   P5  = "Chipping"
 )
+
+# Strips-only pathways derived from a longer pathway's first steps. V6R merged
+# P1a and P1b into one P1 (ringing -> splitting -> crosscutting, ending in
+# chunks), which left no pathway that stops at strips for the heat sector.
+# load_data() rebuilds P1b as P1's first two steps. Skipped when the source
+# pathway is absent or the target already exists (the V6 inputs carry P1b).
+STRIP_PATHWAYS <- list(P1b = list(from = "P1", last_step = 2L))
 
 # Sector display metadata: colours shared across all plot functions.
 # Deployment order within a run is determined at runtime by ramp slope
@@ -122,46 +150,112 @@ SECTOR_META <- tibble::tibble(
 # =============================================================================
 # Call once, then pass the result to simulate().
 
-load_data <- function(data_dir = DATA_DIR) {
-  
-  params <- read_csv(
-    file.path(data_dir, "Chipping V6 - R_Input_Global_Parameters.csv"),
-    show_col_types = FALSE
-  ) %>%
-    select(param, value) %>%
+load_data <- function(data_dir = DATA_DIR, prefix = INPUT_FILE_PREFIX) {
+
+  path <- function(tab) file.path(data_dir, paste0(prefix, "R_Input_", tab, ".csv"))
+
+  # Numbers can arrive as text: a Google Sheets CSV download writes displayed
+  # values, so a cell formatted with a thousands separator comes through as
+  # "1,281.24" and read_csv() guesses the whole column as character. Strip the
+  # separators and coerce; columns that already parsed as numbers are left
+  # untouched. Blank cells (e.g. eroi on the manual axe/hatchet steps) become
+  # NA_real_, which eroi_model.R reads as "no powered energy input".
+  as_num <- function(x) {
+    if (is.numeric(x)) return(x)
+    suppressWarnings(as.numeric(str_remove_all(as.character(x), ",")))
+  }
+
+  params <- read_csv(path("Global_Parameters"), show_col_types = FALSE) %>%
+    transmute(param = str_trim(param), value = as_num(value)) %>%
     deframe()
-  
-  pathways <- read_csv(
-    file.path(data_dir, "Chipping V6 - R_Input_Pathways.csv"),
-    show_col_types = FALSE
-  ) %>%
-    mutate(step = case_when(
+
+  pathways <- read_csv(path("Pathways"), show_col_types = FALSE) %>%
+    mutate(gross_kg_hr = as_num(gross_kg_hr),
+           eroi        = as_num(eroi),
+           step        = as.integer(step)) %>%
+    # Older exports left P4's step numbers blank; infer them from the process.
+    # P4 step 2 produces strips as an intermediate, but these are NOT heating fuel.
+    mutate(step = if_else(is.na(step), case_when(
       pathway_id == "P4" & process == "slabbing"     ~ 1L,
       pathway_id == "P4" & process == "splitting"    ~ 2L,
       pathway_id == "P4" & process == "crosscutting" ~ 3L,
-      pathway_id == "P5"                             ~ 1L,
-      TRUE                                           ~ step
-    )) %>%
-    # eroi arrives as character because one cell in the source CSV carries a
-    # thousands separator ("1,281.24"). Strip it and coerce to numeric. Cells
-    # left blank (the axe/hatchet steps) become NA_real_, which eroi_model.R
-    # reads as "no powered energy input at this step".
-    mutate(eroi = as.numeric(str_remove_all(as.character(eroi), ",")))
-  # P4 step numbers were missing in the source CSV and are inferred above.
-  # P4 step 2 produces strips as an intermediate, but these are NOT heating fuel.
-  
-  scenarios <- read_csv(
-    file.path(data_dir, "Chipping V6 - R_Input_Scenarios.csv"),
-    show_col_types = FALSE
-  ) %>%
-    rename(kg_yr_chunks = kg_yr_chips)
-  
-  tools <- read_csv(
-    file.path(data_dir, "Chipping V6 - R_Input_Tools.csv"),
-    show_col_types = FALSE
-  )
-  
+      pathway_id == "P5"                             ~ 1L
+    ), step))
+  if (anyNA(pathways$step) || anyNA(pathways$gross_kg_hr))
+    stop("Pathways CSV has blank or non-numeric step / gross_kg_hr values.")
+  pathways <- derive_strip_pathways(pathways)
+
+  # V6R exports also carry labour_hours_per_tonne. The workbook states it per
+  # NET tonne -- after the tool's own fuel use, 1000 / (gross_kg_hr x (1 -
+  # 1/eroi)) -- whereas this model works in gross kg throughout (labour =
+  # 1000 / gross_kg_hr; self-consumption is not deducted from output). The
+  # column is not used; this only confirms the export is internally consistent.
+  if ("labour_hours_per_tonne" %in% names(pathways)) {
+    lh      <- as_num(pathways$labour_hours_per_tonne)
+    net_tph <- pathways$gross_kg_hr * if_else(is.na(pathways$eroi), 1, 1 - 1 / pathways$eroi)
+    off     <- abs(lh - 1000 / net_tph) > 1e-4 * lh
+    if (any(off, na.rm = TRUE))
+      warning("labour_hours_per_tonne disagrees with 1000 / net kg/hr for: ",
+              paste(unique(paste(pathways$pathway_id, pathways$tool_id)[which(off)]), collapse = ", "))
+  }
+
+  scenarios <- read_csv(path("Scenarios"), show_col_types = FALSE) %>%
+    rename(kg_yr_chunks = kg_yr_chips) %>%
+    mutate(kg_yr_chunks = as_num(kg_yr_chunks), kg_yr_strips = as_num(kg_yr_strips))
+
+  tools <- read_csv(path("Tools"), show_col_types = FALSE)
+  num_cols <- intersect(c("installed_base_med", "labour_multiplier", "total_stock_units",
+                          "component_life_hrs", "total_component_hours", "units_per_tool",
+                          "spare_units", "non_binding", "wear_applies"), names(tools))
+  tools <- tools %>% mutate(across(all_of(num_cols), as_num))
+  bad   <- tools %>% filter(if_any(all_of(num_cols), is.na))
+  if (nrow(bad) > 0)
+    stop("Blank or non-numeric values (e.g. #REF!) in the Tools CSV for: ",
+         paste(unique(paste(bad$tool_id, bad$component)), collapse = ", "))
+  check_tool_pools(tools, params)
+
   list(params = params, pathways = pathways, scenarios = scenarios, tools = tools)
+}
+
+# Rebuilds strips-only pathways from a longer pathway's first steps (see
+# STRIP_PATHWAYS in the configuration). The new rows are placed directly after
+# the source pathway so combo order -- and with it tie-breaking in rank_combos()
+# -- follows the old P1a-then-P1b layout.
+derive_strip_pathways <- function(pathways, spec = STRIP_PATHWAYS) {
+  for (new_id in names(spec)) {
+    s <- spec[[new_id]]
+    if (new_id %in% pathways$pathway_id || !(s$from %in% pathways$pathway_id)) next
+    rows <- pathways %>%
+      filter(pathway_id == s$from, step <= s$last_step) %>%
+      mutate(pathway_id = new_id)
+    end_form <- unique(rows$output_form[rows$step == s$last_step])
+    if (!identical(end_form, "strips"))
+      stop(new_id, ": step ", s$last_step, " of ", s$from, " does not output strips.")
+    at <- max(which(pathways$pathway_id == s$from))
+    pathways <- bind_rows(pathways[seq_len(at), ], rows, pathways[-seq_len(at), ])
+  }
+  pathways
+}
+
+# Cross-checks the V6R fleet columns against the workbook's own pool totals:
+# for every component, spares + fitted units x wear state must reproduce
+# total_stock_units (SpareParts: N = E + H + L + F x P29 x R). A mismatch means
+# the Tools CSV was exported from an inconsistent sheet.
+check_tool_pools <- function(tools, params) {
+  if (!all(c("units_per_tool", "spare_units", "wear_applies") %in% names(tools)))
+    return(invisible(NULL))
+  wear_state <- param_or(params, "wear_state_installed", 0.5)
+  off <- tools %>%
+    group_by(component) %>%
+    summarise(stock  = first(total_stock_units),
+              spares = first(spare_units),
+              fitted = sum(installed_base_med * units_per_tool * wear_applies) * wear_state,
+              .groups = "drop") %>%
+    filter(abs(spares + fitted - stock) > 1e-4 * stock)
+  if (nrow(off) > 0)
+    warning("spare_units + fitted units x wear state does not reproduce total_stock_units for: ",
+            paste(off$component, collapse = ", "))
+  invisible(off)
 }
 
 # =============================================================================
@@ -359,6 +453,471 @@ tool_remaining_hrs <- function(tool_id, pool_state, tool_pool_map) {
 }
 
 # =============================================================================
+# 4b. FLEET STATE  (internal — the two stock "engines" simulate() can drive)
+# =============================================================================
+# simulate() talks to the tool stock only through a small engine interface,
+# so the production loop is identical whichever stock model is in use:
+#
+#   start_month()          reset this month's hours tallies
+#   tool_rem()             per tool: hours of life left (> 0 = alive)
+#   month_rem()            per tool: fleet-hours it can still run this month
+#   fleet_units()          per tool: units effectively running in parallel
+#   deliverable(tid, hrs)  how many of `hrs` fleet-hours tid could deliver
+#                          right now (a dry run -- changes nothing)
+#   run(tid, hrs)          run tid for hrs fleet-hours; returns hours delivered
+#   audit()                named vectors for the start-of-month audit columns
+#   check()                internal consistency asserts (fleet engine only)
+#
+# make_pooled_engine()  -- the original model (attrition = FALSE). Each
+#   component is one global pool of hours; every fleet stays at
+#   installed_base_med for the whole run, and fleet size only enters as the
+#   monthly cap hours_per_month * installed_base.
+#
+# make_fleet_engine()   -- fleet attrition (attrition = TRUE, the default).
+#   Tools wear parts from day 1, and a tool whose worn-out part can't be
+#   replaced leaves the fleet for good. See the long comment above
+#   make_fleet_engine() for the mechanics.
+#
+# Component classes (classify_components(), from the Tools CSV flags):
+#   wear_part    chain, blades, knives, mech_* -- fitted to one tool each,
+#                worn by that tool's running hours, replaced from spares
+#   battery      battery packs -- shared among the battery tools, worn one
+#                pack-hour per tool-hour, and limit how much of the time a
+#                tool can run (charging; see fleet_duty below)
+#   consumable   two-stroke oil (wear_applies = 0) -- a plain hours pool;
+#                when it runs out every tool that needs it stops for good
+#   non_binding  axe/hatchet handles -- never limit anything; tools whose
+#                only component is non-binding carry no wear state at all
+
+classify_components <- function(tools) {
+  if (!"non_binding"  %in% names(tools)) tools$non_binding  <- 0
+  if (!"wear_applies" %in% names(tools)) tools$wear_applies <- 1
+  tools %>%
+    mutate(component_class = case_when(
+      non_binding == 1                  ~ "non_binding",
+      component %in% BATTERY_COMPONENTS ~ "battery",
+      wear_applies == 0                 ~ "consumable",
+      TRUE                              ~ "wear_part"
+    ))
+}
+
+# Wear parts are consumed in sets of units_per_tool (a chipper runs on 2
+# knives at once, so one chipper-hour wears 2 knife-hours). Batteries are the
+# exception: units_per_tool there is packs *owned* per tool, and only one pack
+# runs at a time, so it is not a wear multiplier.
+wear_set_size <- function(tools) {
+  tools <- classify_components(tools)
+  if (!"units_per_tool" %in% names(tools)) tools$units_per_tool <- 1
+  if_else(tools$component_class == "wear_part", tools$units_per_tool, 1)
+}
+
+param_or <- function(params, name, default) {
+  if (name %in% names(params) && !is.na(params[[name]])) as.numeric(params[[name]]) else default
+}
+
+make_pooled_engine <- function(tools, hours_per_month) {
+  pools          <- build_component_pools(tools)
+  tool_pool_map  <- build_tool_pool_map(tools)
+  pool_state     <- setNames(pools$remaining_pool_hrs, pools$component)
+  installed_base <- tools %>% distinct(tool_id, installed_base_med) %>% deframe()
+  used           <- setNames(rep(0, length(installed_base)), names(installed_base))
+
+  # Knife-set fix: a tool-hour drains set_size component-hours from the pool,
+  # so the tool's remaining life is pool / set_size. All other components
+  # have set_size 1, which leaves them exactly as before.
+  set_size <- split(setNames(wear_set_size(tools), tools$component), tools$tool_id)
+
+  tool_life <- function(tid) {
+    comps <- tool_pool_map[[tid]]
+    if (is.null(comps)) return(0)
+    min(pool_state[comps] / set_size[[tid]][comps], na.rm = TRUE)
+  }
+
+  list(
+    start_month = function() used[] <<- 0,
+    tool_rem    = function() vapply(names(tool_pool_map), tool_life, numeric(1)),
+    month_rem   = function() hours_per_month * installed_base - used,
+    fleet_units = function() installed_base,
+    deliverable = function(tid, hrs)
+      min(hrs, hours_per_month * installed_base[[tid]] - used[[tid]], tool_life(tid)),
+    run = function(tid, hrs) {
+      comps <- tool_pool_map[[tid]]
+      # Every component a tool depends on wears simultaneously when the tool
+      # runs -- including shared pools also drawn on by other tool_ids,
+      # which is exactly the point of pooling them.
+      pool_state[comps] <<- pmax(0, pool_state[comps] - hrs * set_size[[tid]][comps])
+      used[tid]         <<- used[[tid]] + hrs
+      hrs
+    },
+    audit = function() list(
+      remaining_hrs_      = vapply(names(tool_pool_map), tool_life, numeric(1)),
+      remaining_hrs_pool_ = pool_state,
+      n_active_           = installed_base,
+      capacity_hrs_       = hours_per_month * installed_base,
+      duty_               = setNames(rep(1, length(installed_base)), names(installed_base))
+    ),
+    check = function() invisible(TRUE)
+  )
+}
+
+# --- Fleet-attrition engine ----------------------------------------------------
+#
+# HEALTH CELLS. Every (tool_id, wear component) pair keeps a count of fitted
+# parts in n_bins health cells. A part's remaining life is measured in cells
+# of life_hrs / n_bins hours each, and a part in cell j has j - offset cells
+# left, where `offset` (0..1) is how far the whole cohort has worn since it
+# last moved down a cell. Day 0: parts are spread evenly over the cells with
+# offset 0.5, i.e. at the cell midpoints, so average health is exactly 0.5 --
+# the workbook's wear state P29 -- and day-0 hours equal the workbook's
+# "installed x wear state" figure. (If P29 is ever changed from 0.5, a linear
+# day-0 health profile with that mean is used instead.)
+#
+# EVEN WEAR. A tool type's running hours are spread evenly over its active
+# units, so all of a type's fitted parts of one component wear at the same
+# rate. Wearing is therefore an exact shift of the whole cohort: offset grows,
+# and each time it reaches 1 the bottom cell's parts reach zero life (they
+# fail) and every other cell moves down one. No smearing, and a cohort can
+# actually reach zero. A tool type's hours are run event by event -- up to the
+# next part failure on any of its components -- so failures are handled at the
+# moment they happen and the tools that leave mid-month stop contributing from
+# that moment (the survivors pick up the slack, up to their own monthly cap).
+#
+# WHEN A PART FAILS, in this order:
+#   1. fit a spare from that component's spare pool -- salvaged part-worn
+#      spares first, then fresh ones. Spare pools are kept in health cells
+#      too; fresh spares start at full life, salvaged ones keep their health.
+#   2. if the pool is empty and cannibalize = TRUE, take the part off a tool
+#      of another type that shares the pool (e.g. a corded saw's chain for a
+#      petrol saw), least-used type last month first. The donor leaves the
+#      fleet and its other parts go to their spare pools.
+#   3. otherwise the tool leaves the fleet, and its other fitted parts go to
+#      their spare pools (salvage) -- e.g. a saw whose motor dies gives its
+#      half-worn chain back to the chain pool.
+#   A part moved between tools/pools keeps its exact remaining life: it is
+#   split across the two neighbouring cells of its new home, so hours are
+#   conserved exactly. Salvaged parts carry the current health distribution of
+#   the (tool, component) they came from -- i.e. a tool's parts are assumed to
+#   wear independently of one another.
+#
+# BATTERIES. Packs are shared among the battery tools (community charging):
+# one pooled cohort of fitted packs, worn one pack-hour per tool-hour, spread
+# evenly over the packs. A worn-out pack is replaced from spare packs; packs
+# never cause a tool to leave the fleet until none are left at all. Charging
+# limits how much of the time a tool can run (fleet_duty):
+#   duty = min(1, packs * r / ((r + c) * tools), chargers_per_tool * r / c)
+# where r = runtime per charge and c = charge time: each pack runs r hours per
+# r + c hour cycle, and each charger turns a pack round every c hours. Because
+# packs are shared, operators of running saws never wait for a charge, so
+# labour per tonne is unchanged -- only capacity falls.
+#
+# CONSUMABLES (two-stroke oil): a plain hours pool drained one hour per
+# tool-hour; when it empties, every tool that needs it leaves the fleet.
+#
+# Conservation: for every component, hours fitted + hours in spares + hours
+# worn away stays equal to the day-0 total (check()). Hours in a pool that no
+# live tool uses any more are reported as stranded.
+
+day0_weights <- function(n_bins, wear_state) {
+  stopifnot("wear_state_installed must be between 1/3 and 2/3" =
+              wear_state >= 1/3 && wear_state <= 2/3)
+  mid <- (seq_len(n_bins) - 0.5) / n_bins
+  b   <- 12 * (wear_state - 0.5)
+  w   <- (1 - b / 2 + b * mid)
+  w / sum(w)
+}
+
+# Parts in cells j with cohort offset u have j - u cells of life. Re-expresses
+# them on an offset-0 grid (cell k = exactly k cells of life) by splitting each
+# cell between k = j - 1 and k = j; whatever lands on k = 0 has no life left
+# ("dead on arrival") and is returned separately.
+realign_cells <- function(v, u) {
+  if (u <= 0) return(list(cells = v, doa = 0))
+  list(cells = v * (1 - u) + c(v[-1] * u, 0), doa = v[1] * u)
+}
+
+# Takes up to k parts from a pool, lowest health first.
+take_lowest <- function(s, k) {
+  before <- cumsum(s) - s
+  taken  <- pmin(s, pmax(0, k - before))
+  list(s = s - taken, taken = taken)
+}
+
+make_fleet_engine <- function(tools, params, hours_per_month,
+                              n_bins = N_BINS, cannibalize = CANNIBALIZE) {
+  need <- c("units_per_tool", "spare_units", "non_binding", "wear_applies")
+  if (!all(need %in% names(tools)))
+    stop("attrition = TRUE needs the fleet columns ", paste(need, collapse = ", "),
+         " in the Tools CSV (V6R exports). Use attrition = FALSE for older inputs.")
+
+  B     <- n_bins
+  TINY  <- 1e-6                       # tools/parts below this count are zero
+  tools <- classify_components(tools)
+
+  wear_state <- param_or(params, "wear_state_installed", 0.5)
+  r_run      <- param_or(params, "battery_runtime_hr", NA)
+  c_charge   <- param_or(params, "battery_charge_hr", 0)
+  chargers   <- param_or(params, "battery_chargers_per_tool", Inf)
+  if (is.na(r_run) && any(tools$component_class == "battery"))
+    message("No battery_runtime_hr parameter: battery tools run without a charging limit.")
+  w0 <- day0_weights(B, wear_state)
+
+  tool_ids  <- unique(tools$tool_id)
+  comp_rows <- tools %>% distinct(component, .keep_all = TRUE)
+  cls       <- setNames(comp_rows$component_class, comp_rows$component)
+  cell_hrs  <- setNames(comp_rows$component_life_hrs / B, comp_rows$component)
+
+  comp_tools <- split(tools$tool_id, tools$component)
+  tool_comps <- split(tools$component, tools$tool_id)[tool_ids]
+  of_class   <- function(k) lapply(tool_comps, function(cs) cs[cls[cs] == k])
+  wear_of    <- of_class("wear_part")
+  batt_of    <- of_class("battery")
+  cons_of    <- of_class("consumable")
+  stateless  <- vapply(tool_comps, function(cs) all(cls[cs] == "non_binding"), logical(1))
+  stopifnot("at most one battery component per tool" = all(lengths(batt_of) <= 1))
+
+  sets <- tools %>% filter(component_class == "wear_part") %>%
+    group_by(component) %>%
+    summarise(set_size = first(units_per_tool), n_sizes = n_distinct(units_per_tool),
+              spare_units = first(spare_units), .groups = "drop")
+  if (any(sets$n_sizes > 1))
+    stop("Tools sharing a wear component must use the same units_per_tool: ",
+         paste(sets$component[sets$n_sizes > 1], collapse = ", "))
+  set_size <- setNames(sets$set_size, sets$component)
+
+  # ---- mutable state ----------------------------------------------------------
+  N         <- (tools %>% distinct(tool_id, installed_base_med) %>% deframe())[tool_ids]
+  h_used    <- setNames(rep(0, length(tool_ids)), tool_ids)   # per-unit hours this month
+  util_prev <- setNames(rep(0, length(tool_ids)), tool_ids)
+
+  key  <- function(t, c) if (length(c)) paste(t, c, sep = "__") else character(0)
+  inst <- list(); off <- numeric(0)                 # fitted wear parts, per (tool, comp)
+  for (t in tool_ids) for (c in wear_of[[t]]) {
+    inst[[key(t, c)]] <- N[[t]] * w0
+    off[key(t, c)]    <- 0.5
+  }
+  spare <- list()                                   # spare pools (sets / packs), offset 0
+  for (c in sets$component) {
+    spare[[c]] <- numeric(B)
+    spare[[c]][B] <- sets$spare_units[sets$component == c] / set_size[[c]]
+  }
+  batt <- list(); boff <- numeric(0)                # fitted packs, pooled per battery comp
+  for (c in names(cls)[cls == "battery"]) {
+    rows <- tools %>% filter(component == c)
+    batt[[c]]  <- sum(rows$installed_base_med * rows$units_per_tool) * w0
+    boff[c]    <- 0.5
+    spare[[c]] <- numeric(B); spare[[c]][B] <- rows$spare_units[1]
+  }
+  oil <- comp_rows %>% filter(component_class == "consumable") %>%
+    transmute(component, hrs = spare_units * component_life_hrs) %>% deframe()
+  static_hrs <- comp_rows %>% filter(component_class == "non_binding") %>%
+    select(component, total_component_hours) %>% deframe()
+  consumed <- setNames(rep(0, length(cls)), names(cls))
+
+  get_state <- function() list(N = N, h_used = h_used, inst = inst, off = off, spare = spare,
+                               batt = batt, boff = boff, oil = oil, consumed = consumed)
+  set_state <- function(s) {
+    N <<- s$N; h_used <<- s$h_used; inst <<- s$inst; off <<- s$off; spare <<- s$spare
+    batt <<- s$batt; boff <<- s$boff; oil <<- s$oil; consumed <<- s$consumed
+  }
+
+  # ---- hours bookkeeping --------------------------------------------------------
+  cohort_hrs <- function(v, u, c) sum(v * (seq_along(v) - u)) * cell_hrs[[c]]
+  spare_hrs  <- function(c) sum(spare[[c]] * seq_len(B)) * cell_hrs[[c]]
+  comp_hrs <- function(c) {
+    switch(cls[[c]],
+      wear_part   = spare_hrs(c) + sum(vapply(comp_tools[[c]], function(t)
+                      cohort_hrs(inst[[key(t, c)]], off[[key(t, c)]], c), numeric(1))),
+      battery     = cohort_hrs(batt[[c]], boff[[c]], c) + spare_hrs(c),
+      consumable  = oil[[c]],
+      non_binding = static_hrs[[c]])
+  }
+
+  fleet_duty <- function(t) {
+    bc <- batt_of[[t]]
+    if (!length(bc) || is.na(r_run)) return(1)
+    packs <- sum(batt[[bc]]); units <- sum(N[comp_tools[[bc]]])
+    if (units < TINY || packs < TINY) return(0)
+    min(1, packs * r_run / ((r_run + c_charge) * units), chargers * r_run / c_charge)
+  }
+
+  tool_life <- function(t) {
+    if (N[[t]] < TINY) return(0)
+    hrs <- c(vapply(wear_of[[t]], function(c)
+               cohort_hrs(inst[[key(t, c)]], off[[key(t, c)]], c) + spare_hrs(c), numeric(1)),
+             vapply(c(batt_of[[t]], cons_of[[t]], tool_comps[[t]][cls[tool_comps[[t]]] == "non_binding"]),
+                    comp_hrs, numeric(1)))
+    if (length(hrs) == 0) Inf else min(hrs)
+  }
+
+  # ---- leaving the fleet, failures ------------------------------------------------
+  # Removes k units of tool t. Their fitted wear parts (except `except`, which
+  # the caller has already dealt with) go to the spare pools, keeping their
+  # remaining life. Shared battery packs stay with the pack pool.
+  remove_tools <- function(t, k, except = NULL) {
+    k <- min(k, N[[t]])
+    if (k <= 0) return(invisible())
+    frac <- k / N[[t]]
+    for (c in setdiff(wear_of[[t]], except)) {
+      kk   <- key(t, c)
+      part <- inst[[kk]] * frac
+      inst[[kk]] <<- inst[[kk]] - part
+      spare[[c]] <<- spare[[c]] + realign_cells(part, off[[kk]])$cells
+    }
+    N[t] <<- N[[t]] - k
+    if (N[[t]] > 0 && N[[t]] < TINY) remove_tools(t, N[[t]])
+  }
+
+  replace_parts <- function(t, c, n_fail) {
+    kk <- key(t, c)
+    short <- n_fail
+    # 1. spares, part-worn first
+    tk <- take_lowest(spare[[c]], short)
+    spare[[c]] <<- tk$s
+    inst[[kk]] <<- inst[[kk]] + tk$taken
+    short <- short - sum(tk$taken)
+    # 2. strip a tool of another type sharing this component
+    if (short > TINY && cannibalize) {
+      donors <- setdiff(comp_tools[[c]], t)
+      donors <- donors[N[donors] >= TINY]
+      for (d in donors[order(util_prev[donors])]) {
+        while (short > TINY && N[[d]] >= TINY) {
+          k    <- min(short, N[[d]])
+          dk   <- key(d, c)
+          part <- inst[[dk]] * (k / sum(inst[[dk]]))
+          inst[[dk]] <<- inst[[dk]] - part
+          moved <- realign_cells(part, off[[dk]])
+          inst[[kk]] <<- inst[[kk]] + moved$cells
+          remove_tools(d, k, except = c)
+          short <- short - (k - moved$doa)
+        }
+        if (short <= TINY) break
+      }
+    }
+    # 3. no part to be had: these units leave the fleet (however few -- the
+    # fitted-part count must always match the fleet count)
+    if (short > 0) remove_tools(t, short, except = c)
+  }
+
+  # The cohort's offset is carried as offset - 1 (within ~1e-9 of 0) rather
+  # than reset to exactly 0, so the event tolerance never creates or loses
+  # hours on the parts that stay fitted.
+  wear_event <- function(t, c) {
+    kk     <- key(t, c)
+    v      <- inst[[kk]]
+    n_fail <- v[1]
+    inst[[kk]] <<- c(v[-1], 0)
+    off[kk]    <<- off[[kk]] - 1
+    if (n_fail > 0) replace_parts(t, c, n_fail)
+  }
+
+  battery_event <- function(c) {
+    v      <- batt[[c]]
+    n_fail <- v[1]
+    tk     <- take_lowest(spare[[c]], n_fail)
+    spare[[c]] <<- tk$s
+    batt[[c]]  <<- c(v[-1], 0) + tk$taken
+    boff[c]    <<- boff[[c]] - 1
+    if (sum(batt[[c]]) < TINY)
+      for (t in comp_tools[[c]]) remove_tools(t, N[[t]])
+  }
+
+  consumable_event <- function(c) {
+    oil[c] <<- 0
+    for (t in comp_tools[[c]]) remove_tools(t, N[[t]])
+  }
+
+  # ---- running a tool ----------------------------------------------------------------
+  # Runs tool t for up to `hours` fleet-hours this month, event by event.
+  # Returns the fleet-hours actually delivered (less than asked only if the
+  # monthly cap or the fleet itself runs out first).
+  age_tool <- function(t, hours) {
+    delivered <- 0
+    if (stateless[[t]]) {
+      d <- min(hours, max(0, N[[t]] * (hours_per_month - h_used[[t]])))
+      if (N[[t]] > 0) h_used[t] <<- h_used[[t]] + d / N[[t]]
+      return(d)
+    }
+    wc <- wear_of[[t]]; ks <- key(t, wc); bc <- batt_of[[t]]; cc <- cons_of[[t]]
+    repeat {
+      n_t <- N[[t]]
+      if (n_t < TINY || delivered >= hours * (1 - 1e-12)) break
+      h_cap <- hours_per_month * fleet_duty(t) - h_used[[t]]
+      if (h_cap <= 1e-12) break
+      need  <- (hours - delivered) / n_t
+
+      e_w <- (1 - off[ks]) * cell_hrs[wc]
+      e_b <- if (length(bc)) (1 - boff[[bc]]) * cell_hrs[[bc]] * sum(batt[[bc]]) / n_t else Inf
+      e_c <- if (length(cc)) oil[[cc]] / n_t else Inf
+      e   <- min(e_w, e_b, e_c)
+      dt  <- min(need, h_cap, e)
+
+      off[ks] <<- off[ks] + dt / cell_hrs[wc]
+      if (length(bc)) boff[bc] <<- boff[[bc]] + dt * n_t / (sum(batt[[bc]]) * cell_hrs[[bc]])
+      if (length(cc)) oil[cc]  <<- oil[[cc]] - dt * n_t
+      consumed[c(wc, bc, cc)] <<- consumed[c(wc, bc, cc)] + dt * n_t
+      h_used[t] <<- h_used[[t]] + dt
+      delivered <- delivered + dt * n_t
+
+      if (dt >= e * (1 - 1e-12)) {
+        for (i in seq_along(ks)) if (off[[ks[i]]] >= 1 - 1e-9) wear_event(t, wc[i])
+        if (length(bc) && boff[[bc]] >= 1 - 1e-9)                battery_event(bc)
+        if (length(cc) && oil[[cc]] <= dt * n_t * 1e-9)          consumable_event(cc)
+      }
+    }
+    delivered
+  }
+
+  initial_hrs <- vapply(names(cls), comp_hrs, numeric(1))
+
+  list(
+    start_month = function() {
+      cap <- hours_per_month * vapply(tool_ids, fleet_duty, numeric(1))
+      util_prev <<- ifelse(cap > 0, h_used / cap, 1)
+      h_used[]  <<- 0
+    },
+    tool_rem    = function() vapply(tool_ids, tool_life, numeric(1)),
+    month_rem   = function() N * pmax(0, hours_per_month * vapply(tool_ids, fleet_duty, numeric(1)) - h_used),
+    fleet_units = function() N * vapply(tool_ids, fleet_duty, numeric(1)),
+    deliverable = function(tid, hrs) {
+      s <- get_state(); on.exit(set_state(s))
+      age_tool(tid, hrs)
+    },
+    run = function(tid, hrs) age_tool(tid, hrs),
+    audit = function() {
+      duty  <- vapply(tool_ids, fleet_duty, numeric(1))
+      alive <- N >= TINY
+      comps <- names(cls)[cls != "non_binding"]
+      list(
+        remaining_hrs_      = vapply(tool_ids, tool_life, numeric(1)),
+        remaining_hrs_pool_ = vapply(names(cls), comp_hrs, numeric(1)),
+        n_active_           = N,
+        capacity_hrs_       = N * hours_per_month * duty,
+        duty_               = duty,
+        spare_units_        = vapply(comps, function(c) switch(cls[[c]],
+                                consumable = oil[[c]] / (cell_hrs[[c]] * B),
+                                battery    = sum(spare[[c]]),
+                                sum(spare[[c]]) * set_size[[c]]), numeric(1)),
+        stranded_hrs_       = vapply(comps, function(c)
+                                if (any(alive[comp_tools[[c]]])) 0 else comp_hrs(c), numeric(1))
+      )
+    },
+    check = function() {
+      comps <- names(cls)[cls != "non_binding"]
+      now   <- vapply(comps, comp_hrs, numeric(1)) + consumed[comps]
+      bad   <- abs(now - initial_hrs[comps]) > 1e-7 * pmax(1, initial_hrs[comps])
+      if (any(bad)) stop("Fleet hours not conserved for: ", paste(comps[bad], collapse = ", "))
+      for (t in tool_ids) for (c in wear_of[[t]]) {
+        n_parts <- sum(inst[[key(t, c)]])
+        if (abs(n_parts - N[[t]]) > 1e-6 * max(1, N[[t]]))
+          stop("Fitted ", c, " count (", n_parts, ") differs from active ", t, " (", N[[t]], ")")
+      }
+      invisible(TRUE)
+    },
+    initial_hrs = initial_hrs
+  )
+}
+
+# =============================================================================
 # 5. BUILD COMBOS  (internal — called by simulate())
 # =============================================================================
 # Cartesian product of tool choices across steps for each pathway.
@@ -453,89 +1012,129 @@ build_combos <- function(pathways) {
 # the woodsplitter purely by chance), while chain_preserving_labour_first
 # breaks it deliberately by total_hr_per_tonne instead.
 
-rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strategy,
-                        tool_hours_used, hours_per_month) {
-  combo_scores <- combos %>%
-    rowwise() %>%
-    mutate(
-      viable = {
-        ids               <- str_split(tool_ids, "\\|")[[1]]
-        remaining         <- vapply(ids, tool_remaining_hrs, numeric(1),
-                                     pool_state = pool_state, tool_pool_map = tool_pool_map)
-        monthly_remaining <- hours_per_month * installed_base[ids] - tool_hours_used[ids]
-        all(remaining > 0) && all(monthly_remaining > 0)
-      },
-      # Fleet throughput: bottleneck is the step with the lowest
-      # (per-unit throughput * installed_base).  This correctly accounts for
-      # fleet size when choosing which combo to run first.
-      fleet_bottleneck_kg_hr = {
-        ids   <- str_split(tool_ids,   "\\|")[[1]]
-        tputs <- str_split(step_tputs, "\\|")[[1]] %>% as.numeric()
-        bases <- installed_base[ids]
-        bases[is.na(bases)] <- 0
-        min(tputs * bases)
-      },
-      # min_remaining_life expressed in bottleneck-fleet-equivalent hours:
-      # remaining_hrs[step] * (fleet_bottleneck / fleet_tput[step])
-      # A step with higher fleet throughput runs proportionally fewer hours
-      # to produce the same output, so its remaining life is scaled down.
-      min_remaining_life = {
-        ids   <- str_split(tool_ids,   "\\|")[[1]]
-        tputs <- str_split(step_tputs, "\\|")[[1]] %>% as.numeric()
-        bases <- installed_base[ids]
-        bases[is.na(bases)] <- 0
-        remaining <- vapply(ids, tool_remaining_hrs, numeric(1),
-                             pool_state = pool_state, tool_pool_map = tool_pool_map)
-        fleet_tputs <- tputs * bases
-        if (!viable) 0 else min(remaining * (fleet_bottleneck_kg_hr / fleet_tputs))
-      },
-      # Total operator-hours per tonne of output for this combo, summed
-      # across all steps (manual + powered combined -- see labour_hours_
-      # model.R for a manual/powered split of the same underlying figure).
-      # This is a per-unit, fleet-independent figure: it does not change
-      # as pool_state depletes, only the set of *viable* combos does.
-      total_hr_per_tonne = {
-        tputs <- str_split(step_tputs, "\\|")[[1]] %>% as.numeric()
-        sum(1000 / tputs)
-      },
-      # Chain-preservation metric: kg produced per hour of "chain" pool
-      # consumed. A chain-hour is wear regardless of how much wood that hour
-      # cuts, so this is just the chainsaw step's own gross_kg_hr (P1's plain
-      # bucking is ~5-13x faster per chain-hour than P2's disc-bucking or
-      # P3/P4's slabbing -- milling boards with a chainsaw is slow). Combos
-      # with no chainsaw step at all (P5, wood chipper) consume zero
-      # chain-hours and rank above everything else, since Inf sorts first
-      # under desc().
-      chain_kg_per_hr = {
-        ids          <- str_split(tool_ids,   "\\|")[[1]]
-        tputs        <- str_split(step_tputs, "\\|")[[1]] %>% as.numeric()
-        chainsaw_idx <- which(ids %in% CHAIN_TOOL_IDS)
-        if (length(chainsaw_idx) == 0) Inf else tputs[chainsaw_idx[1]]
-      }
-    ) %>%
-    ungroup()
+# Per-step views of the 79 combos, built once per simulate() call so that
+# rank_combos() and the dead-combo check can work on whole columns at once
+# instead of re-splitting every combo's pipe-joined tool_ids/step_tputs
+# strings row by row on every call (which is what made a run take ~10s).
+#
+#   tool   n_combos x max_steps character matrix of tool_ids (NA where a
+#          combo has fewer steps than the longest pathway)
+#   tput   same shape, per-unit gross_kg_hr at each step (as rounded in
+#          step_tputs -- the same figures the production loop uses)
+#   has_step  logical mask of the real (non-padding) cells
+#   total_hr_per_tonne, chain_kg_per_hr  -- static per-combo ranking
+#          metrics (see rank_combos() below); neither depends on fleet state
+build_combo_matrices <- function(combos) {
+  ids     <- str_split(combos$tool_ids, "\\|")
+  tputs   <- lapply(str_split(combos$step_tputs, "\\|"), as.numeric)
+  n_steps <- max(lengths(ids))
+  pad     <- function(x, fill) c(x, rep(fill, n_steps - length(x)))
 
-  viable <- combo_scores %>% filter(viable)
-  if (nrow(viable) == 0)
-    return(viable %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne, -chain_kg_per_hr))
+  tool <- do.call(rbind, lapply(ids,   pad, fill = NA_character_))
+  tput <- do.call(rbind, lapply(tputs, pad, fill = NA_real_))
+
+  list(
+    tool               = tool,
+    tput               = tput,
+    has_step           = !is.na(tool),
+    total_hr_per_tonne = vapply(tputs, function(t) sum(1000 / t), numeric(1)),
+    chain_kg_per_hr    = vapply(seq_along(ids), function(i) {
+      chainsaw_idx <- which(ids[[i]] %in% CHAIN_TOOL_IDS)
+      if (length(chainsaw_idx) == 0) Inf else tputs[[i]][chainsaw_idx[1]]
+    }, numeric(1))
+  )
+}
+
+# Looks up a named per-tool vector at every (combo, step) cell of the combo
+# matrices. Padding cells come back NA; a real step whose tool is missing
+# from `v` gets `missing_as` instead.
+by_step <- function(cm, v, missing_as = 0) {
+  out <- matrix(unname(v[cm$tool]), nrow = nrow(cm$tool))
+  out[cm$has_step & is.na(out)] <- missing_as
+  out
+}
+
+# Row-wise minimum over the real steps of a combo matrix.
+row_min <- function(m) {
+  out <- m[, 1]
+  for (j in seq_len(ncol(m))[-1]) out <- pmin(out, m[, j], na.rm = TRUE)
+  out
+}
+
+# Per-tool inputs (all named by tool_id), computed fresh by simulate() before
+# every call so they reflect the current fleet/pool state:
+#   tool_rem     hours of life the tool can still deliver (> 0 = alive)
+#   month_rem    fleet-hours the tool can still run THIS month
+#   fleet_units  effective number of units running in parallel -- used only
+#                to size each step's fleet throughput for throughput_first /
+#                longevity_first (installed_base in the pooled engine; active
+#                units x battery duty in the fleet-attrition engine)
+
+rank_combos <- function(combos, cm, tool_rem, month_rem, fleet_units, strategy) {
+  remaining         <- by_step(cm, tool_rem)
+  monthly_remaining <- by_step(cm, month_rem)
+  units             <- by_step(cm, fleet_units)
+
+  viable <- rowSums(cm$has_step & !(remaining > 0 & monthly_remaining > 0)) == 0
+
+  # Fleet throughput: bottleneck is the step with the lowest
+  # (per-unit throughput * units in service). This accounts for fleet size
+  # when choosing which combo to run first.
+  fleet_tputs            <- cm$tput * units
+  fleet_bottleneck_kg_hr <- row_min(fleet_tputs)
+
+  # min_remaining_life expressed in bottleneck-fleet-equivalent hours:
+  # remaining_hrs[step] * (fleet_bottleneck / fleet_tput[step])
+  # A step with higher fleet throughput runs proportionally fewer hours
+  # to produce the same output, so its remaining life is scaled down.
+  min_remaining_life <- row_min(remaining * (fleet_bottleneck_kg_hr / fleet_tputs))
+  min_remaining_life[!viable] <- 0
+
+  # total_hr_per_tonne: operator-hours per tonne summed across all steps
+  # (manual + powered combined -- see labour_hours_model.R for the split).
+  # Per-unit and fleet-independent: it never changes as stock depletes, only
+  # the set of *viable* combos does.
+  #
+  # chain_kg_per_hr: kg produced per hour of "chain" pool consumed. A
+  # chain-hour is wear regardless of how much wood that hour cuts, so this is
+  # just the chainsaw step's own gross_kg_hr (plain bucking is ~5-13x faster
+  # per chain-hour than disc-bucking or slabbing -- milling boards with a
+  # chainsaw is slow). Combos with no chainsaw step at all (P5, wood chipper)
+  # consume zero chain-hours and rank above everything else, since Inf sorts
+  # first under desc().
+  scored <- combos %>%
+    mutate(viable                 = viable,
+           fleet_bottleneck_kg_hr = fleet_bottleneck_kg_hr,
+           min_remaining_life     = min_remaining_life,
+           total_hr_per_tonne     = cm$total_hr_per_tonne,
+           chain_kg_per_hr        = cm$chain_kg_per_hr) %>%
+    filter(viable)
+
+  if (nrow(scored) == 0)
+    return(scored %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne, -chain_kg_per_hr))
 
   ranked <- switch(strategy,
-                   throughput_first              = viable %>% arrange(desc(fleet_bottleneck_kg_hr)),
-                   longevity_first               = viable %>% arrange(desc(min_remaining_life)),
-                   labour_hours_first            = viable %>% arrange(total_hr_per_tonne),
-                   chain_preserving_first        = viable %>% arrange(desc(chain_kg_per_hr)),
-                   chain_preserving_labour_first = viable %>% arrange(desc(chain_kg_per_hr), total_hr_per_tonne),
+                   throughput_first              = scored %>% arrange(desc(fleet_bottleneck_kg_hr)),
+                   longevity_first               = scored %>% arrange(desc(min_remaining_life)),
+                   labour_hours_first            = scored %>% arrange(total_hr_per_tonne),
+                   chain_preserving_first        = scored %>% arrange(desc(chain_kg_per_hr)),
+                   chain_preserving_labour_first = scored %>% arrange(desc(chain_kg_per_hr), total_hr_per_tonne),
                    proportional = {
                      # STUB: true proportional allocation not yet implemented.
                      message("'proportional' strategy not yet implemented; using throughput_first")
-                     viable %>% arrange(desc(fleet_bottleneck_kg_hr))
+                     scored %>% arrange(desc(fleet_bottleneck_kg_hr))
                    },
                    stop("Unknown strategy: '", strategy, "'. ",
                         "Use 'throughput_first', 'longevity_first', 'labour_hours_first', ",
                         "'chain_preserving_first', 'chain_preserving_labour_first', or 'proportional'.")
   )
-  
+
   ranked %>% select(-viable, -fleet_bottleneck_kg_hr, -total_hr_per_tonne, -chain_kg_per_hr)
+}
+
+# A combo is dead once any of its tools has no life left (tool_rem <= 0).
+dead_combos <- function(cm, tool_rem) {
+  rowSums(cm$has_step & by_step(cm, tool_rem) <= 0, na.rm = TRUE) > 0
 }
 
 # =============================================================================
@@ -592,6 +1191,18 @@ rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strat
 #   max_months            integer (default MAX_MONTHS)
 #   production_multiplier numeric (default PRODUCTION_MULTIPLIER)
 #   ramp_delay_months     integer (default RAMP_DELAY_MONTHS)
+#   attrition             TRUE (default, ATTRITION): fleet-attrition engine --
+#                         parts wear from day 1, units leave the fleet for good
+#                         when a worn part can't be replaced, battery tools are
+#                         limited by packs and charging (section 4b). FALSE:
+#                         the original pooled-hours model with constant fleets.
+#   n_bins                health cells per component (default N_BINS)
+#   cannibalize           allow stripping a part off a tool of another type
+#                         sharing it when the spare pool is empty (default
+#                         CANNIBALIZE). FALSE = parts only move when the tool
+#                         carrying them leaves the fleet.
+#   check_every_month     run the engine's conservation / fleet-count asserts
+#                         at the end of every month (default TRUE)
 #
 # Demand model:
 #   Chunks: ramped from zero. Sectors deploy sequentially after the delay,
@@ -613,22 +1224,24 @@ rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strat
 #   state_<combo_id>      — "idle" | "contributing" | "dead"
 #   kg_<combo_id>         — kg produced by this combo this month
 #   remaining_hrs_<tool>       — tool's current binding constraint, i.e.
-#                                min remaining hours across the pools that
-#                                tool depends on (start-of-month snapshot).
-#                                Shared pools (e.g. "chain") are reflected
-#                                identically across every tool_id that draws
-#                                on them.
-#   remaining_hrs_pool_<component> — remaining hours in the underlying
-#                                component pool itself (start-of-month
-#                                snapshot). One column per unique component
-#                                name; see build_component_pools().
+#                                min remaining hours across the components
+#                                that tool depends on (start-of-month
+#                                snapshot). Pooled engine: the shared pool
+#                                hours (identical across every tool_id that
+#                                draws on a pool). Fleet engine: hours on the
+#                                tool's own fitted parts plus the shared
+#                                spares; 0 once the fleet is gone.
+#   remaining_hrs_pool_<component> — remaining hours in the component's
+#                                stock as a whole (start-of-month snapshot):
+#                                fitted on any tool plus spares. One column per
+#                                unique component name. Wear parts used in
+#                                sets (chipper knives) count set-hours.
 #   hours_used_<tool_id>      — that tool's total fleet-hours actually run
 #                                THIS month, pooled across every pathway that
 #                                used it (end-of-month tally, resets to 0
-#                                every month). Should never exceed
-#                                hours_per_month * installed_base_med for that
-#                                tool_id -- see tool_hours_used in the monthly
-#                                loop and the viability check in rank_combos().
+#                                every month). Never exceeds capacity_hrs_ for
+#                                that tool_id -- see the viability check in
+#                                rank_combos().
 #   hours_used_path_<pathway_id>__<tool_id> — the same tool's fleet-hours
 #                                this month, broken out by which pathway's
 #                                combo consumed them. Sums back to
@@ -636,8 +1249,20 @@ rank_combos <- function(combos, pool_state, tool_pool_map, installed_base, strat
 #                                that used that tool_id this month -- a
 #                                breakdown of the one shared pool above, not
 #                                a separate budget per pathway.
+#   n_active_<tool_id>        — units in service at the start of the month
+#                                (constant installed_base_med when attrition
+#                                = FALSE)
+#   capacity_hrs_<tool_id>    — fleet-hours the tool could run this month:
+#                                hours_per_month x n_active x duty
+#   duty_<tool_id>            — share of the time a unit can run (below 1 only
+#                                for battery tools limited by packs/charging)
+#   spare_units_<component>   — spare stock left (fleet engine only; litres
+#                                for two-stroke oil, packs for batteries)
+#   stranded_hrs_<component>  — hours left in a component no live tool can
+#                                use any more (fleet engine only)
 #
-# The resolved sector_ramps tibble is attached as attr(result, "sector_ramps").
+# The resolved sector_ramps tibble is attached as attr(result, "sector_ramps"),
+# and the engine used as attr(result, "attrition").
 
 simulate <- function(sectors,
                      strategy,
@@ -646,20 +1271,24 @@ simulate <- function(sectors,
                      hours_per_month       = HOURS_PER_MONTH,
                      max_months            = MAX_MONTHS,
                      production_multiplier = PRODUCTION_MULTIPLIER,
-                     ramp_delay_months     = RAMP_DELAY_MONTHS) {
-  
+                     ramp_delay_months     = RAMP_DELAY_MONTHS,
+                     attrition             = ATTRITION,
+                     n_bins                = N_BINS,
+                     cannibalize           = CANNIBALIZE,
+                     check_every_month     = TRUE) {
+
   if (is.null(run_label))
     run_label <- paste(names(sectors), unname(sectors), sep = "=", collapse = " | ")
-  
+
   # --------------------------------------------------------------------------
   # Build sector ramps and demand ceilings
   # --------------------------------------------------------------------------
-  
+
   sector_ramps <- compute_sector_ramps(sectors, data$scenarios, data$params)
-  
+
   chunks_ceiling_kg_yr   <- sum(sector_ramps$ceiling_kg_yr)
   chunks_ceiling_monthly <- chunks_ceiling_kg_yr / 12
-  
+
   # Strip demand: from the "heat" scenario if supplied, else zero.
   monthly_demand_strips <- if ("heat" %in% names(sectors)) {
     heat_row <- data$scenarios %>%
@@ -670,19 +1299,27 @@ simulate <- function(sectors,
   } else {
     0
   }
-  
+
   # --------------------------------------------------------------------------
   # Initialise state
   # --------------------------------------------------------------------------
-  
-  pools          <- build_component_pools(data$tools)
-  tool_pool_map  <- build_tool_pool_map(data$tools)
-  combos         <- build_combos(data$pathways)
-  pool_state     <- setNames(pools$remaining_pool_hrs, pools$component)
-  installed_base <- data$tools %>% distinct(tool_id, installed_base_med) %>% deframe()
+
+  # The tool stock (see section 4b): either the fleet-attrition engine or the
+  # original pooled-hours ledger. Everything below talks to it only through
+  # the engine interface, so both run through the identical production loop.
+  eng <- if (attrition) {
+    make_fleet_engine(data$tools, data$params, hours_per_month,
+                      n_bins = n_bins, cannibalize = cannibalize)
+  } else {
+    make_pooled_engine(data$tools, hours_per_month)
+  }
+
+  combos   <- build_combos(data$pathways)
+  cm       <- build_combo_matrices(combos)
+  tool_ids <- unique(data$tools$tool_id)
 
   # Every (pathway_id, tool_id) pair a tool_id can be selected under -- a tool
-  # shared across pathways (e.g. chainsaw_battery in P1a/P1b/P2/P4) gets one
+  # shared across pathways (e.g. chainsaw_battery in P1/P1b/P2/P4) gets one
   # slot per pathway here, purely so usage can be *attributed* by pathway for
   # reporting. The cap itself is still enforced once per tool_id, pooled
   # across all of them (tool_hours_used below) -- these per-pathway slots are
@@ -693,37 +1330,39 @@ simulate <- function(sectors,
   stockpile_chunks <- 0
   stockpile_strips <- 0
   results          <- vector("list", max_months)
-  
+  short_commits    <- 0
+
   # --------------------------------------------------------------------------
   # Monthly loop
   # --------------------------------------------------------------------------
-  
-  for (month in seq_len(max_months)) {
-    
-    # ---- 1. Snapshot pool state (start of month) ----------------------------
 
-    pool_state_som <- pool_state
-    
+  for (month in seq_len(max_months)) {
+
+    # ---- 1. Snapshot stock state (start of month) ----------------------------
+
+    eng$start_month()
+    audit_som <- eng$audit()
+
     # ---- 2. Chunk demand this month (ramped) --------------------------------
     # Sectors deploy sequentially after the delay period: trucks first, then
     # remaining sectors in order of steepest ramp slope. Each ramps linearly
     # from 0 to its ceiling over ramp_months, then the next begins.
-    
+
     months_since_delay     <- max(0L, month - ramp_delay_months)
     active_ramp_sector_val <- "delay"
     ramp_progress_val      <- 0
-    
+
     monthly_demand_chunks <- if (months_since_delay == 0) {
       0
     } else {
       cumulative  <- 0
       remaining   <- months_since_delay
       found       <- FALSE
-      
+
       for (i in seq_len(nrow(sector_ramps))) {
         sr <- sector_ramps[i, ]
         sector_monthly <- sr$ceiling_kg_yr / 12
-        
+
         if (remaining >= sr$ramp_months) {
           cumulative <- cumulative + sector_monthly
           remaining  <- remaining - sr$ramp_months
@@ -731,29 +1370,29 @@ simulate <- function(sectors,
           fraction   <- remaining / sr$ramp_months
           cumulative <- cumulative + sector_monthly * fraction
           remaining  <- 0
-          
+
           active_ramp_sector_val <- sr$sector
           ramp_progress_val      <- fraction
           found                  <- TRUE
           break
         }
       }
-      
+
       if (!found) {
         active_ramp_sector_val <- "complete"
         ramp_progress_val      <- 1
       }
-      
+
       min(cumulative, chunks_ceiling_monthly)
     }
-    
+
     # ---- 3. Production targets ---------------------------------------------
-    
+
     target_chunks <- monthly_demand_chunks * production_multiplier
     target_strips <- monthly_demand_strips  * production_multiplier
-    
+
     # ---- 4. Initialise monthly accumulators --------------------------------
-    
+
     produced_chunks <- 0
     produced_strips <- 0
     combo_states    <- setNames(rep("idle", nrow(combos)), combos$global_combo_id)
@@ -761,8 +1400,8 @@ simulate <- function(sectors,
 
     # Fleet-hours each tool has used so far THIS month, shared across the
     # chunks and strips loops below (same physical fleet either way). Resets
-    # to 0 every month -- unlike pool_state, this is not a lifetime tally.
-    tool_hours_used <- setNames(rep(0, length(installed_base)), names(installed_base))
+    # to 0 every month -- a reporting tally; the engine enforces the cap.
+    tool_hours_used <- setNames(rep(0, length(tool_ids)), tool_ids)
 
     # Same tally, broken down by which pathway's combo the hours came from --
     # for reporting only (see tool_pathway_keys above). Entries for the same
@@ -770,15 +1409,20 @@ simulate <- function(sectors,
     # are shares of that one pool, not separate budgets.
     tool_pathway_hours_used <- setNames(rep(0, length(tool_pathway_keys)), tool_pathway_keys)
 
+    # Tools that turned out unable to deliver any hours this month despite
+    # looking viable (guards the loop against re-picking them forever).
+    blocked <- character(0)
+
     # ---- 5. Production loop (chunks then strips) ---------------------------
-    
+
     for (output_type in c("chunks", "strips")) {
       target_remaining <- if (output_type == "chunks") target_chunks else target_strips
       if (target_remaining <= 0) next
-      
+
       while (target_remaining > 0) {
-        ranked <- rank_combos(combos, pool_state, tool_pool_map, installed_base, strategy,
-                              tool_hours_used, hours_per_month) %>%
+        month_rem <- eng$month_rem()
+        month_rem[blocked] <- 0
+        ranked <- rank_combos(combos, cm, eng$tool_rem(), month_rem, eng$fleet_units(), strategy) %>%
           filter(output_form == output_type)
         if (nrow(ranked) == 0) break
 
@@ -787,90 +1431,79 @@ simulate <- function(sectors,
         tool_ids_vec   <- str_split(combo$tool_ids,   "\\|")[[1]]
         step_tputs_vec <- str_split(combo$step_tputs, "\\|")[[1]] %>% as.numeric()
 
-        fleet_tputs   <- step_tputs_vec * installed_base[tool_ids_vec]
-        fleet_btn_idx <- which.min(fleet_tputs)
+        # Fleet-hours each step would need to cover the whole remaining
+        # target (every step processes the same mass).
+        ideal_fleet_hrs <- target_remaining / step_tputs_vec
 
-        # Ideal fleet-hours per step: (target / fleet_tput) * installed_base
-        ideal_fleet_hrs <- (target_remaining / fleet_tputs) *
-          installed_base[tool_ids_vec]
+        # How much of that each step's tool can actually deliver right now --
+        # capped by its remaining hours_per_month budget for the month (see
+        # rank_combos() comment above) and by its remaining life. In the fleet
+        # engine this is a dry run of the real wear, so units that would leave
+        # the fleet part-way are accounted for.
+        step_ceilings <- vapply(seq_along(tool_ids_vec), function(i)
+          eng$deliverable(tool_ids_vec[i], ideal_fleet_hrs[i]), numeric(1))
 
-        # Each step's ceiling is capped by whichever binds tighter: hours left
-        # in this tool's hours_per_month budget for the month (see rank_combos()
-        # comment above), or hours left in the pool(s) it depends on.
-        monthly_hrs_remaining <- hours_per_month * installed_base[tool_ids_vec] -
-          tool_hours_used[tool_ids_vec]
+        # The tightest step scales the whole combo down; kg follows directly
+        # (= target / max_ratio, since every step handles the same mass).
+        max_ratio        <- max(1, ideal_fleet_hrs / step_ceilings)
+        actual_fleet_hrs <- ideal_fleet_hrs / max_ratio
+        kg_this_combo    <- max(0, min(target_remaining / max_ratio, target_remaining))
 
-        step_ceilings <- pmin(
-          monthly_hrs_remaining,
-          vapply(tool_ids_vec, tool_remaining_hrs, numeric(1),
-                 pool_state = pool_state, tool_pool_map = tool_pool_map)
-        )
-
-        max_ratio <- max(ideal_fleet_hrs / step_ceilings)
-        
-        if (max_ratio <= 1) {
-          actual_fleet_hrs <- ideal_fleet_hrs
-          kg_this_combo    <- target_remaining
-        } else {
-          actual_fleet_hrs <- ideal_fleet_hrs / max_ratio
-          btn_per_unit_hrs <- actual_fleet_hrs[fleet_btn_idx] /
-            installed_base[tool_ids_vec[fleet_btn_idx]]
-          kg_this_combo    <- btn_per_unit_hrs * fleet_tputs[fleet_btn_idx]
+        if (!(kg_this_combo > 0)) {
+          blocked <- union(blocked, tool_ids_vec[!(step_ceilings > 0)])
+          next
         }
-        
-        kg_this_combo <- max(0, min(kg_this_combo, target_remaining))
-        
+
         pathway_tool_key <- paste(combo$pathway_id, tool_ids_vec, sep = "__")
 
+        delivered <- numeric(length(tool_ids_vec))
         for (i in seq_along(tool_ids_vec)) {
-          tid   <- tool_ids_vec[i]
-          comps <- tool_pool_map[[tid]]
-          # Every component a tool depends on wears simultaneously when the
-          # tool runs -- including shared pools also drawn on by other
-          # tool_ids, which is exactly the point of pooling them.
-          pool_state[comps]      <- pmax(0, pool_state[comps] - actual_fleet_hrs[i])
-          tool_hours_used[tid]   <- tool_hours_used[tid] + actual_fleet_hrs[i]
+          tid <- tool_ids_vec[i]
+          delivered[i] <- eng$run(tid, actual_fleet_hrs[i])
+          tool_hours_used[tid] <- tool_hours_used[tid] + delivered[i]
 
           key <- pathway_tool_key[i]
-          tool_pathway_hours_used[key] <- tool_pathway_hours_used[key] + actual_fleet_hrs[i]
+          tool_pathway_hours_used[key] <- tool_pathway_hours_used[key] + delivered[i]
         }
-        
+
+        # The dry run above should make delivery exact; if a step ever falls
+        # short, scale this combo's output to its weakest step and count it.
+        shortfall <- min(delivered / actual_fleet_hrs)
+        if (shortfall < 1 - 1e-9) {
+          short_commits <- short_commits + 1
+          kg_this_combo <- kg_this_combo * shortfall
+        }
+
         if (output_type == "chunks") produced_chunks <- produced_chunks + kg_this_combo
         else                         produced_strips  <- produced_strips  + kg_this_combo
-        
+
         target_remaining  <- target_remaining - kg_this_combo
         combo_states[cid] <- "contributing"
         combo_kg[cid]     <- combo_kg[cid] + kg_this_combo
       }
     }
-    
+
     # ---- 6. Mark dead combos (end-of-month tool state) ---------------------
-    
-    dead_mask <- combos %>%
-      rowwise() %>%
-      mutate(dead = {
-        ids       <- str_split(tool_ids, "\\|")[[1]]
-        remaining <- vapply(ids, tool_remaining_hrs, numeric(1),
-                             pool_state = pool_state, tool_pool_map = tool_pool_map)
-        any(remaining <= 0)
-      }) %>%
-      pull(dead)
-    
+
+    dead_mask <- dead_combos(cm, eng$tool_rem())
+
     combo_states[combos$global_combo_id[dead_mask]] <- "dead"
     n_dead_combos <- sum(dead_mask)
-    
+
+    if (check_every_month) eng$check()
+
     # ---- 7. Update stockpile -----------------------------------------------
-    
+
     stockpile_chunks_som <- stockpile_chunks
     stockpile_strips_som <- stockpile_strips
-    
+
     stockpile_chunks <- stockpile_chunks + produced_chunks -
       min(stockpile_chunks + produced_chunks, monthly_demand_chunks)
     stockpile_strips <- stockpile_strips  + produced_strips -
       min(stockpile_strips  + produced_strips,  monthly_demand_strips)
-    
+
     # ---- 8. Production sufficient? -----------------------------------------
-    
+
     # FLOAT_TOL guards against double-precision rounding in the chained
     # multiply/divide/subtract arithmetic above (a handful of ULPs on a ~1e11+
     # magnitude value) tripping a false "insufficient" a hair below exact
@@ -879,11 +1512,10 @@ simulate <- function(sectors,
     production_sufficient <-
       (stockpile_chunks_som + produced_chunks >= monthly_demand_chunks * (1 - FLOAT_TOL)) &&
       (stockpile_strips_som  + produced_strips  >= monthly_demand_strips  * (1 - FLOAT_TOL))
-    
+
     # ---- 9. Assemble audit row ---------------------------------------------
 
-    tool_remaining_som <- vapply(names(tool_pool_map), tool_remaining_hrs, numeric(1),
-                                 pool_state = pool_state_som, tool_pool_map = tool_pool_map)
+    wide <- function(v, prefix) as_tibble(as.list(v)) %>% rename_with(~ paste0(prefix, .x))
 
     results[[month]] <- bind_cols(
       tibble(
@@ -902,17 +1534,24 @@ simulate <- function(sectors,
         active_ramp_sector    = active_ramp_sector_val,
         ramp_progress         = ramp_progress_val
       ),
-      as_tibble(as.list(combo_states)) %>% rename_with(~ paste0("state_", .x)),
-      as_tibble(as.list(combo_kg))     %>% rename_with(~ paste0("kg_",    .x)),
-      as_tibble(as.list(tool_remaining_som)) %>% rename_with(~ paste0("remaining_hrs_", .x)),
-      as_tibble(as.list(pool_state_som))     %>% rename_with(~ paste0("remaining_hrs_pool_", .x)),
-      as_tibble(as.list(tool_hours_used))    %>% rename_with(~ paste0("hours_used_", .x)),
-      as_tibble(as.list(tool_pathway_hours_used)) %>% rename_with(~ paste0("hours_used_path_", .x))
+      wide(combo_states, "state_"),
+      wide(combo_kg,     "kg_"),
+      wide(audit_som$remaining_hrs_,      "remaining_hrs_"),
+      wide(audit_som$remaining_hrs_pool_, "remaining_hrs_pool_"),
+      wide(tool_hours_used,               "hours_used_"),
+      wide(tool_pathway_hours_used,       "hours_used_path_"),
+      !!!imap(audit_som[setdiff(names(audit_som), c("remaining_hrs_", "remaining_hrs_pool_"))],
+              ~ wide(.x, .y))
     )
   }
-  
+
+  if (short_commits > 0)
+    warning(short_commits, " combo run(s) delivered fewer hours than planned; ",
+            "their output was scaled down to match.")
+
   out <- bind_rows(results)
   attr(out, "sector_ramps") <- sector_ramps
+  attr(out, "attrition")    <- attrition
   out
 }
 
@@ -976,6 +1615,19 @@ ramp_complete_month <- function(sim_result, buffer_months = 10) {
   complete_months <- sim_result$month[sim_result$active_ramp_sector == "complete"]
   base_month <- if (length(complete_months) > 0) min(complete_months) else max(sim_result$month)
   min(base_month + buffer_months, max(sim_result$month))
+}
+
+# End of the x-axis for charts that follow the tool stock wearing out
+# (component wear, combo survival, effective labour hours): a few months past
+# the first shortfall -- the same rule as the production chart -- or past ramp
+# completion if that is later. With the V6R inputs the stock lasts ~5 years,
+# long after demand has finished ramping, so cutting these charts at ramp
+# completion would hide almost all of the wear. Runs that never fall short
+# show the full horizon.
+analysis_end_month <- function(sim_result, buffer_months = 5) {
+  fail <- sim_result$month[!sim_result$production_sufficient]
+  end  <- if (length(fail) > 0) min(fail) + buffer_months else max(sim_result$month)
+  min(max(end, ramp_complete_month(sim_result)), max(sim_result$month))
 }
 
 # =============================================================================
@@ -1362,6 +2014,15 @@ plot_results <- function(result, out_dir = ".",
 # if (FALSE) {
 #
 #   dat <- load_data()
+#
+#   # Reference 5-sector run with fleet attrition (the default), the same
+#   # run on the old constant-fleet model, and with no stripping of idle
+#   # tools for parts (see section 4b)
+#   sectors <- c(transport = "food_transport", farm_gate = "farm_gate",
+#                electricity = "electricity_5", water = "water", heat = "heat")
+#   fleet  <- simulate(sectors, "chain_preserving_labour_first", dat)
+#   old    <- simulate(sectors, "chain_preserving_labour_first", dat, attrition = FALSE)
+#   strict <- simulate(sectors, "chain_preserving_labour_first", dat, cannibalize = FALSE)
 #
 #   # Chunks + strips + 5% electricity
 #   result <- simulate(

@@ -60,6 +60,19 @@ source("wood_gasification_model_0721.R")
          )
          plot_life_sensitivity_sweep(sweep_df)
 
+###--- Part 3b: Fleet attrition (who leaves the fleet when) and how the
+###    result compares with the old constant-fleet model and with the
+###    strict rule (no stripping parts off idle tools of another type)
+         plot_fleet_attrition(result, dat)
+
+         run_comparison <- compare_runs(list(
+           attrition      = result,
+           constant_fleet = simulate(scenario_sectors, scenario_strategy, dat, attrition = FALSE),
+           no_stripping   = simulate(scenario_sectors, scenario_strategy, dat, cannibalize = FALSE)
+         ), dat)
+         print(run_comparison)
+         write.csv(run_comparison, "run_comparison.csv", row.names = FALSE)
+
          
 ### --- Sanity Checks
 report <- summarise_tool_hours_monthly(result, dat) %>%

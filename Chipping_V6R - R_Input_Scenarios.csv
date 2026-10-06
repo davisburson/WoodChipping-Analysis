@@ -1,0 +1,15 @@
+scenario_id,scenario_name,kg_yr_chips,kg_yr_strips
+food_transport,Food transportation only,106297933311,0
+farm_gate,Farm gate only,563946290946,0
+water,Water treatment only,290916104505,0
+electricity_5,5 per cent of global electricity,600356774302,0
+electricity_10,10 per cent of global electricity,1200713548604,0
+heat,Heating only,0,772492000000
+food_only,Food production and transportation,670244224257,0
+food_water,"Food, transport and water",961160328762,0
+food_water_heat,"Food, transport, water and heating",961160328762,772492000000
+food_water_heat_5elec,"Food, transport, water, heating, 5% elec",1561517103064,772492000000
+food_water_heat_10elec,"Food, transport, water, heating, 10% elec",2161873877367,772492000000
+food_heat,"Food, transport and heating",670244224257,772492000000
+food_heat_5elec,"Food, transport, heating, 5% elec",1270600998560,772492000000
+food_heat_10elec,"Food, transport, heating, 10% elec",1870957772862,772492000000
