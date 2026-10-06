@@ -1,7 +1,7 @@
 "pathway_id","output_form","n_combos","min_total_hr","min_total_combo","min_total_tools","max_total_hr","max_total_combo","max_total_tools","mean_total_hr","mean_pct_manual"
-"P5","chunks",1,2.75080461034853,"P5_wcp","woodchipper",2.75080461034853,"P5_wcp","woodchipper",2.75080461034853,0
-"P1a","chunks",36,10.1762525053958,"P1a_csb_wsp_bwi","chainsaw_battery|woodsplitter|bandsaw_industrial",26.3586358685019,"P1a_csc_axs_tbi","chainsaw_corded|axe_splitting|tablesaw_industrial",19.6041688083691,0.180613951951368
+"P5","chunks",1,0.0361352353957639,"P5_wcp","woodchipper",0.0361352353957639,"P5_wcp","woodchipper",0.0361352353957639,0
+"P1","chunks",36,11.6567900496484,"P1_csb_wsp_bwi","chainsaw_battery|woodsplitter|bandsaw_industrial",26.3586358685019,"P1_csc_axs_tbi","chainsaw_corded|axe_splitting|tablesaw_industrial",19.9743031944322,0.180613951951368
 "P3","chunks",18,12.6241679604494,"P3_csp_skl","chainsaw_petrol|skillsaw",64.7903393462049,"P3_csb_bwr","chainsaw_battery|bandsaw_residential",35.307165971769,0
 "P2","chunks",3,14.6783006189493,"P2_csb_hat","chainsaw_battery|hatchet",15.2778713159798,"P2_csc_hat","chainsaw_corded|hatchet",14.9326687366803,0.782459366133301
 "P4","chunks",9,15.5112863478461,"P4_csp_axh_bwi","chainsaw_petrol|axe_and_hatchet|bandsaw_industrial",29.4591000442468,"P4_csb_axh_tbi","chainsaw_battery|axe_and_hatchet|tablesaw_industrial",23.8082750628985,0.156503949078395
-"P1b","strips",12,0.663314910266463,"P1b_csb_wsp","chainsaw_battery|woodsplitter",6.94869798030318,"P1b_csc_axs","chainsaw_corded|axe_splitting",4.18620280381664,0.671133552291672
+"P1b","strips",12,2.14385245451901,"P1b_csb_wsp","chainsaw_battery|woodsplitter",6.94869798030318,"P1b_csc_axs","chainsaw_corded|axe_splitting",4.55633718987977,0.671133552291672
