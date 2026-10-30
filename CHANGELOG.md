@@ -8,6 +8,94 @@ Reference run below = 5-sector scenario (`food_transport`, `farm_gate`,
 `electricity_5`, `water`, `heat`); "CPLF" = `chain_preserving_labour_first`,
 "LHF" = `labour_hours_first`.
 
+## 2026-10-29
+
+Inputs were rebuilt from the 2026-10-29 workbook copy (`Chipping_V6R (4).xlsx`), and tool self-consumption was added to the R model. Together they move the reference first shortfall from month 62 to **29** (CPLF) and from 57 to **28** (LHF). Almost all of that is the corrected electricity and water demand: on the 2026-10-27 inputs, that fix alone moves CPLF from 62 to 29.
+
+### Changed (inputs, from the workbook)
+- **Electricity and water demand x6.80.** EnergyDemand E01 converted TWh of electricity as if it were TWh of syngas (0.366 bn kg wood/TWh), which left out the engine and generator. It now uses the wood-to-electricity efficiency (P28, 2.49 bn kg/TWh).
+  - Water 291 -> 1,957 bn kg/yr; `electricity_5` 600 -> 4,039 bn kg/yr.
+  - Reference peak chunk demand 130 -> **556 Mt/month**, 4.4x the annual global wood harvest (EnergyDemand column L).
+  - Electricity and water now take 14.6 and 7.1 months to ramp (about 2.2 and 1.0 before), so the ramp completes at month 34.7 instead of 16.2. R sizes the vehicle-generator build-out from the electricity, so this follows directly.
+- **Moisture basis of supply.** Parameters C14 is now a 20%-moisture density, 518 kg/m3 (NZ Timber Unlimited density note), matching the 20%-moisture LHV used for demand. It was 480 kg/m3, a 12%-moisture density (S04) that had been treated as oven-dry. Every rate rises 7.9%, and so does every EROI, except the splitter's typed 608 kg/hr.
+- **Chipper.**
+  - Loose-chip volumes now use a 0.36 solid-volume (packing) factor (Parameters C84; COFORD Connects HT21 gives 0.35-0.37 for forest chips). Throughput 27,674 -> 10,751 kg/hr; EROI 46.82 -> 18.19.
+  - Knife life (C103) is now knife-life volume over productivity in the same chip volume: 100.6 -> 51.8 h.
+- **Harvest/transport uplift** 1.0324 -> 1.0215, because E22 (bulk density for harvesting) now links to the green density, 932.8 (was a typed 400).
+- **Heating haulage.** The uplift is also charged on strips. The `heat` row now carries 16.6 bn kg/yr of *chunk* demand (strips x the log-moving + haul uplifts), since that fuel is gasifier chunks.
+
+### Added (R)
+- **Tool self-consumption** (`build_combos()`, `simulate()`).
+  - **How it's computed:** every powered tool runs on gasified chunks, burning 1/eroi kg per kg it processes. A combo burns `fuel_per_kg` = sum(1/eroi) over its powered steps. This is the closed form of the fuel-for-the-fuel series, so no iteration is needed.
+  - **Chunk combos:** `step_tputs` and `bottleneck_kg_hr` are now net, i.e. x `net_factor` = 1 - `fuel_per_kg` (0.736-0.993). Tool hours, wear, the monthly caps, strategy ranking and labour are therefore all per net tonne.
+  - **Strip combos** stay gross. The chunks their tools burn are made in a third pass each month and count toward chunk sufficiency.
+  - **New audit columns:** `kg_tool_fuel_chunks` and `kg_tool_fuel_strips`. Up to the reference shortfall, chunk tools burn 189 Mt (2.6% of gross) and strip tools burn 41 Mt of chunks (2.3% of strips).
+  - **Effect on the (4) inputs:** first shortfall 30 -> 29 (CPLF), 28 unchanged (LHF). Netting the chunk combos alone changes neither; charging the strip fuel to chunks costs the CPLF month.
+- **Tool-fuel chart** (`eroi_model.R`: `compute_tool_fuel_over_time()`, `plot_tool_fuel()`; `tool_fuel.png`/`.pdf`, `tool_fuel_monthly.csv`, run from the master script).
+  - Tool fuel per month, by the pathway whose tools burned it, and as a share of the wood delivered.
+  - **Reference run, months 1-28:** 230 Mt, 2.6% of the 8,903 Mt delivered. By pathway: P1 105, P3 63, P1b 41, P2 19, P5 2 Mt.
+  - **Peak:** 8.9% in month 12. In months 11-16 industrial bandsaws hit their monthly cap, and the strategy falls back to battery saw + axe + industrial tablesaw, which burns 29% extra.
+  - **The rest of the run:** about 3-4% while the chipper, the bandsaw/dropsaw P1 combos and the splitter (strips) run; then 1.6% on skillsaw slabbing (P3); then 0.7% on disc-bucking (P2).
+  - No existing output changed.
+- **Demand-ramp chart shows tool fuel** (`plot_results()`).
+  - The simulated tool fuel (`kg_tool_fuel_chunks` + `kg_tool_fuel_strips`) is a wedge on top of final demand.
+  - The dark line is now final demand plus tool fuel.
+  - The first shortfall is marked, since the wedge ends with production there.
+  - Sectors now stack in deployment order, trucks at the bottom. ggplot's default had put the first sector on top, so later sectors pushed earlier ones up.
+- **Self-consumption reaches labour and the other results.**
+  - The labour model's monthly operator-hours equal the tool hours `simulate()` ran, to 2e-16 relative. So the hours to make the fuel, including the strip-fuel pass, are in the FTE and hr/t figures. Chunk hr/t is per net tonne.
+  - **Months 1-28, with vs without self-consumption:**
+    - Chunk operator-hours +4.2% (96.1 -> 100.1 bn); chunk hr/t 13.53 -> 14.02; peak chunk FTE 40.9M -> 41.3M.
+    - Strip hours -13.6%. Strips now keep the woodsplitters to month 16, where before they lost them in month 10.
+  - Tool wear, the monthly fleet caps, `tool_hours_monthly.csv`, `compare_runs()` and the life sweep all run on the same netted tool hours.
+- **Side effect on the chain-preserving strategies.**
+  - `chain_kg_per_hr` is now net for chunk combos, so a combo whose downstream tools burn more fuel delivers fewer net chunks per chain-hour.
+  - Chain-preserving labour-first now keeps axes, not the woodsplitter, on chunks. The splitters used to wear out on chunks by month 10.
+  - The labour tie-break now only separates combos with equal fuel.
+  - Ranking on the gross chainsaw rate instead (the old behaviour) gives the same first shortfall (29) and chunk hr/t 14.10 vs 14.02. Kept as is.
+- **The heat row's chunk demand is now read** (`simulate()`): 1.39 Mt/month, flat from month 1. Previously R took only strips from the heat row. It doesn't move the first shortfall, and it's too small to see on the demand-ramp chart, which doesn't draw it.
+
+### Results (reference, CPLF)
+- **First shortfall:** 62 -> 29 (LHF 57 -> 28). Constant fleet 62 -> 29; no stripping 59 -> 29. The shortfall now falls inside the ramp: chunk demand is 527 of 556 Mt/month in month 29. The chain pool runs out in month 30.
+- **Last viable month per pathway:** P1 31 -> 22, P1b 61 -> 28, P2 61 -> 28, P3 42 -> 22, P4 31 -> 22, P5 7 -> 4.
+- **Fleets reach zero:** chipper 6; dropsaw 12; residential / industrial tablesaw 16 / 17; splitter 17; bandsaws and skillsaw 24; petrol chainsaw 29; battery and corded 30.
+- **Labour:** chunks 14.25 -> 14.02 hr/t (now per net tonne), peak 15.3M -> 41.3M FTE. Strips 4.10 -> 3.02 hr/t, peak 1.67M -> 1.54M FTE.
+- **Life-multiplier sweep** (0.25x ... 3x): 16, 22, 26, 29, 33, 37, 43, 57. It was 21, 35, 48, 62, 76, 90, 117, 120 (censored).
+- **EROI, best / worst per pathway:** P1 42.53 / 3.79, P1b 903.07 / 25.05, P2 150.51 / 136.89, P3 56.00 / 4.17, P4 35.69 / 4.17, P5 18.19.
+
+### Noticed, not changed
+- **Harvest-fuel density (E22).** E22 now divides harvest fuel per m3 by the *green* density. The uplift multiplies kg of 20%-moisture chunks, so it should probably use C14 (518), which gives a log-moving uplift of 1.47% rather than 0.82%.
+- **Splitter rate.** The moisture basis of the splitter's 608 kg/hr (typed, forum-sourced) is unknown, so the C14 change doesn't touch it.
+
+## 2026-10-27
+
+Three sets of changes: chart-only fixes for the manuscript figures (no model
+logic changed; the six CSVs `gasification_master.R` writes were byte-identical
+before and after), then the master script's sector-role fix below, which does
+change results, then a resync of the input CSVs with the latest workbook, which
+changes the chipper's EROI only.
+
+### Fixed
+- **Food transport was ramped as the wrong sector type** (`gasification_master.R`). The master script passed the sector role `transport`, but `compute_sector_ramps()` only recognises `trucks`, so food transport was ramped as an electrical-output sector (0.38 months at the shared electrical slope, 23.0 Mt/month) instead of direct drive over `truck_ramp_months` = 2 (4.4 Mt/month). The role is now `trucks`. `simulate()` does not validate role names, so nothing flagged it.
+  - **Ramp timing:** trucks ramp months 2–4 (was 2–2.4); electricity, water and farm gate each start 1.6 months later; chunk demand reaches its ceiling at month ~16.2 instead of ~14.6. Monthly chunk demand is lower in months 3–16 (e.g. month 3: 4.4 vs 23.0 Mt; month 6: 54.9 vs 85.2 Mt); unchanged from month 17.
+  - **First shortfall** (fleet attrition): CPLF 61 → **62**, LHF 55 → **57**. Constant fleet: identical to attrition, as before. No stripping: CPLF 58 → 59, LHF 53 → 55. Life-multiplier sweep (CPLF): 0.25x 19 → 21, 0.5x 33 → 35, 0.75x 47 → 48, 1x 61 → 62, 1.25x 74 → 76, 1.5x 88 → 90, 2x 116 → 117, 3x censored at 120 both.
+  - **Last viable month per pathway** (CPLF): P1 29 → 31, P1b 60 → 61, P2 60 → 61, P3 40 → 42, P4 29 → 31, P5 5 → 7. Every fleet reaches zero 1–2 months later (chipper 7 → 9, bandsaws 31 → 33, skillsaw 42 → 44, petrol/corded/battery saws 57/58/62 → 58/60/63).
+  - **Totals** (CPLF, whole run): chunks 7,102 → 7,091 Mt; strips 3,862 → 3,927 Mt (strips demand is met one month longer). Realised labour for chunks 14.24 → 14.25 hr/t, strips 4.13 → 4.10 hr/t; peak chunks workforce 14.4M → 15.3M FTE (peak month 12 → 14, during the ramp); peak strips workforce unchanged (1.67M FTE).
+  - Usage examples in the comments of `wood_gasification_model_0721.R`, `labour_hours_model.R`, `wear_sensitivity_model.R` and `CLAUDE.md` also said `transport`; changed to `trucks`.
+  - `gasification_master.R` now writes `life_sensitivity_sweep.csv` (previously saved by hand, last on 2026-10-06), so the CSV stays in step with its chart.
+- **Component-wear lines stopped short of 0%** (`compute_component_wear_over_time()`). An exhausted pool reads a few 1e-16 below zero from floating-point round-off; the chart's 0–100% y-limits dropped those rows (the "Removed 87 rows" warning), so the bandsaw-blade lines ended at ~3% in month 30 and the chain lines just above 0% in month 61 instead of running along 0%. `remaining_fraction` is now clamped at 0.
+- **Woodchipper EROI input was stale** (`Chipping_V6R - R_Input_Pathways.csv`). The input CSVs were built on 2026-10-06 from the 2026-09-26 copy of the workbook. Rebuilding all four from the 2026-10-27 copy with `tools/build_v6r_csvs.py` differs in one row only, P5: the chipper's rated power (Productivity J34, typed in, no source cited) went from 204.4 to 300 kW, so its EROI falls 68.71 → **46.82** and `labour_hours_per_tonne` rises 0.03667 → 0.03692. `simulate()` uses neither column, so every simulation output is unchanged (all seven other output CSVs and every PNG byte-identical). Only `combo_eroi.csv` and `pathway_eroi.csv` change: P5's EROI is now 46.82, below P3's best (51.89).
+
+### Added
+- **Check that the script's own constants still match the workbook** (`load_data()`). `HOURS_PER_MONTH` (300), `RAMP_DELAY_MONTHS` (2) and the 30-day month in `compute_sector_ramps()` are set in the script, not read from the Global_Parameters CSV. `load_data()` now warns if the CSV's `hours_per_day` x `days_per_month`, `ramp_delay_months` or `days_per_month` differ from them. All three match today.
+
+### Changed
+- **Ramp-band labels no longer overprint** (production and demand-ramp charts). The Delay/Transport/Electricity/Water bands are a few months wide; their centred labels printed on top of each other. New helpers `label_tiers()` and `text_units_per_char()` (section 9) estimate each label's width and drop overlapping labels to a lower row; the top margin grows by one text row per extra row.
+- **Production chart series labels** ("Chunks"/"Strips") now sit above the middle of each series' plateau rather than its first peak month — strips peak from month 1, which put their label among the band labels.
+- **Sector names missing from `SECTOR_META`** now display in sentence case with spaces (`transport` → "Transport") instead of the raw role name.
+- **Fleet-attrition panel notes** ("…M at day 0 / gone by month N") go bottom-left or top-right, whichever corner the line stays clear of; the fixed bottom-left corner overprinted the line in six panels.
+- **Y-axes in Mt instead of scientific notation** (production, demand-ramp and stockpile charts): `label_scientific()` → `label_number(scale = 1e-9)`, axis titles `kg` → `Mt` (1 Mt = 1e9 kg).
+
 ## 2026-10-06
 
 ### Added

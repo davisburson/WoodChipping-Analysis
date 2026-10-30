@@ -14,9 +14,10 @@
 #   Manual hours:        steps where human muscular effort is the sole cutting
 #                        force (axe and hatchet variants).
 #   Tool-assisted hours: all other steps; the operator guides powered equipment.
-#   Both are calculated as 1000 / gross_kg_hr per step, summed across steps
-#   in the combo. These are per-unit, single-operator figures independent of
-#   fleet size.
+#   Both are calculated as 1000 / kg_hr per step, summed across steps in the
+#   combo, using build_combos()' step_tputs -- net of the combo's own tool
+#   fuel for chunk combos, so chunk figures are per net tonne. These are
+#   per-unit, single-operator figures independent of fleet size.
 #
 # STRUCTURE
 #   1. Configuration
@@ -39,7 +40,7 @@
 #
 #   # Point 3 — effective hr/t over time (requires a simulate() result)
 #   result <- simulate(
-#     sectors  = c(transport = "food_transport", farm_gate = "farm_gate", electricity = "electricity_5", water = "water", heat = "heat"),
+#     sectors  = c(trucks = "food_transport", farm_gate = "farm_gate", electricity = "electricity_5", water = "water", heat = "heat"),
 #     strategy = "labour_hours_first",
 #     data     = dat
 #   )
@@ -181,7 +182,8 @@ summarise_pathway_hours <- function(combo_hrs) {
 # for each month:
 #
 #   - Total operator-hours (manual and powered separately): for each combo,
-#     each step's hours = kg_produced_by_combo / gross_kg_hr_of_that_step.
+#     each step's hours = kg_produced_by_combo / that step's kg/hr (net of
+#     the combo's tool fuel for chunk combos, see build_combos()).
 #     Every step processes the same mass, so this gives the true hours run
 #     at each stage. Summed across all steps and all combos.
 #

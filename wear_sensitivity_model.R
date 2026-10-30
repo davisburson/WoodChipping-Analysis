@@ -68,7 +68,7 @@
 #   dat <- load_data()
 #
 #   result <- simulate(
-#     sectors  = c(transport = "food_transport", farm_gate = "farm_gate",
+#     sectors  = c(trucks = "food_transport", farm_gate = "farm_gate",
 #                  electricity = "electricity_5", water = "water", heat = "heat"),
 #     strategy = "labour_hours_first",
 #     data     = dat
@@ -82,7 +82,7 @@
 #
 #   sweep_df <- run_life_sensitivity_sweep(
 #     data     = dat,
-#     sectors  = c(transport = "food_transport", farm_gate = "farm_gate",
+#     sectors  = c(trucks = "food_transport", farm_gate = "farm_gate",
 #                  electricity = "electricity_5", water = "water", heat = "heat"),
 #     strategy = "labour_hours_first"
 #   )
@@ -143,7 +143,10 @@ compute_component_wear_over_time <- function(sim_result, data) {
   out <- tool_components %>%
     left_join(pool_remaining, by = "component", relationship = "many-to-many") %>%
     left_join(pool_totals, by = "component") %>%
-    mutate(remaining_fraction = if_else(day0_hrs > 0, remaining_hrs / day0_hrs, 0)) %>%
+    # pmax(0, ...): an exhausted pool can read a few 1e-16 below zero from
+    # floating-point round-off; the plot's 0-100% axis would drop those rows
+    # and cut the line off before it reaches 0%.
+    mutate(remaining_fraction = if_else(day0_hrs > 0, pmax(0, remaining_hrs / day0_hrs), 0)) %>%
     group_by(month, tool_id) %>%
     mutate(is_binding = remaining_hrs == min(remaining_hrs)) %>%
     ungroup() %>%
@@ -581,18 +584,34 @@ plot_fleet_attrition <- function(sim_result, data, out_dir = ".") {
     filter(month <= x_max) %>%
     mutate(tool_name = factor(tool_name, levels = first_drop$tool_name))
 
+  # Each panel's note goes bottom-left, under a fleet still near full strength
+  # there, or else top-right, over a fleet that has already shrunk --
+  # whichever corner the line stays clear of across the note's estimated
+  # width. A fixed bottom-left corner put the note on top of the line wherever
+  # a fleet collapsed early.
+  panel_w_in <- (10 - 0.9) / ggplot2::wrap_dims(nlevels(plot_df$tool_name))[2]
+  per_char   <- text_units_per_char(2.8, x_max, panel_w_in)
+
   panel_labels <- plot_df %>%
     group_by(tool_name) %>%
     summarise(
       label = paste0(scales::label_number(accuracy = 0.01, scale = 1e-6, suffix = "M")(first(day0)),
                      " at day 0",
                      if (any(share <= 0)) paste0("\ngone by month ", min(month[share <= 0])) else ""),
-      .groups = "drop")
+      width       = max(nchar(str_split_1(label, "\n"))) * per_char,
+      left_clear  = all(share[month <= 1 + width] >= 0.4),
+      right_clear = all(share[month >= x_max - width] <= 0.6),
+      .groups = "drop") %>%
+    mutate(at_left = left_clear | !right_clear,
+           x       = if_else(at_left, 1, x_max),
+           y       = if_else(at_left, 0.08, 0.95),
+           hjust   = if_else(at_left, 0, 1),
+           vjust   = if_else(at_left, 0, 1))
 
   p <- ggplot(plot_df, aes(x = month, y = share)) +
     geom_line(colour = OKABE_ITO[1], linewidth = 0.8) +
-    geom_text(data = panel_labels, aes(x = 1, y = 0.08, label = label),
-              hjust = 0, vjust = 0, size = 2.8, colour = "grey30", lineheight = 0.95) +
+    geom_text(data = panel_labels, aes(x = x, y = y, label = label, hjust = hjust, vjust = vjust),
+              size = 2.8, colour = "grey30", lineheight = 0.95) +
     facet_wrap(~ tool_name) +
     scale_x_continuous(expand = expansion(mult = c(0.02, 0.04))) +
     scale_y_continuous(labels = scales::label_percent(), limits = c(0, 1),
@@ -670,7 +689,7 @@ compare_runs <- function(runs, data) {
 #   source("wear_sensitivity_model.R")
 #   dat <- load_data()
 #
-#   sectors <- c(transport = "food_transport", farm_gate = "farm_gate",
+#   sectors <- c(trucks = "food_transport", farm_gate = "farm_gate",
 #                electricity = "electricity_5", water = "water", heat = "heat")
 #
 #   result <- simulate(sectors = sectors, strategy = "labour_hours_first", data = dat)

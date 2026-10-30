@@ -23,6 +23,6 @@ tablesaw_industrial,Industrial Tablesaw,Electricity,4747049.579,1,blade_tablesaw
 tablesaw_industrial,Industrial Tablesaw,Electricity,4747049.579,1,mech_tablesaw,13569462.9,484,6567620043,1,222450.2115,0,1
 tablesaw_residential,Residential Tablesaw,Electricity,21946975.79,1,blade_tablesaw,29662307.21,571.5,16952008571,1,16315294.518000001,0,1
 tablesaw_residential,Residential Tablesaw,Electricity,21946975.79,1,mech_tablesaw,13569462.9,484,6567620043,1,222450.2115,0,1
-woodchipper,Wood Chipper,Petrol,102963.1752,1,knives_woodchipper,137284.2336,100.6475102,13817316.31,2,34321.0584,0,1
+woodchipper,Wood Chipper,Petrol,102963.1752,1,knives_woodchipper,137284.2336,51.7919095,7110212.602,2,34321.0584,0,1
 woodchipper,Wood Chipper,Petrol,102963.1752,1,mech_woodchipper,68642.11679,5245,360027902.6,1,17160.5292,0,1
 woodsplitter,Wood Splitter,Petrol,6162560.195,1,mech_woodsplitter,4108373.464,400,1643349385,1,1027093.366,0,1

@@ -8,7 +8,7 @@
 #   source("wood_gasification_model_0721.R")
 #   dat <- load_data()
 #   result <- simulate(
-#sectors  = c(transport    = "food_transport",
+#sectors  = c(trucks       = "food_transport",
 #             farm_gate    = "farm_gate",
 #             electricity  = "electricity_5",
 #             water        = "water",
@@ -169,6 +169,21 @@ load_data <- function(data_dir = DATA_DIR, prefix = INPUT_FILE_PREFIX) {
     transmute(param = str_trim(param), value = as_num(value)) %>%
     deframe()
 
+  # HOURS_PER_MONTH, RAMP_DELAY_MONTHS and the 30-day month in
+  # compute_sector_ramps() are set in this script, not read from the CSV.
+  # Flag it if the workbook's values have moved away from them.
+  hard_coded <- c(hours_per_month   = HOURS_PER_MONTH,
+                  ramp_delay_months = RAMP_DELAY_MONTHS,
+                  days_per_month    = 30)
+  from_csv   <- c(hours_per_month   = unname(params["hours_per_day"] * params["days_per_month"]),
+                  ramp_delay_months = unname(params["ramp_delay_months"]),
+                  days_per_month    = unname(params["days_per_month"]))
+  off <- !is.na(from_csv) & abs(from_csv - hard_coded) > 1e-9
+  if (any(off))
+    warning("Global_Parameters CSV disagrees with constants set in this script: ",
+            paste0(names(hard_coded)[off], " = ", from_csv[off], " in the CSV vs ",
+                   hard_coded[off], " here", collapse = "; "))
+
   pathways <- read_csv(path("Pathways"), show_col_types = FALSE) %>%
     mutate(gross_kg_hr = as_num(gross_kg_hr),
            eroi        = as_num(eroi),
@@ -186,9 +201,9 @@ load_data <- function(data_dir = DATA_DIR, prefix = INPUT_FILE_PREFIX) {
   pathways <- derive_strip_pathways(pathways)
 
   # V6R exports also carry labour_hours_per_tonne. The workbook states it per
-  # NET tonne -- after the tool's own fuel use, 1000 / (gross_kg_hr x (1 -
-  # 1/eroi)) -- whereas this model works in gross kg throughout (labour =
-  # 1000 / gross_kg_hr; self-consumption is not deducted from output). The
+  # NET tonne of each tool on its own -- after that tool's own fuel use, 1000 /
+  # (gross_kg_hr x (1 - 1/eroi)). This model nets fuel per combo instead
+  # (build_combos(): every step's fuel comes out of the same flow), so the
   # column is not used; this only confirms the export is internally consistent.
   if ("labour_hours_per_tonne" %in% names(pathways)) {
     lh      <- as_num(pathways$labour_hours_per_tonne)
@@ -923,6 +938,17 @@ make_fleet_engine <- function(tools, params, hours_per_month,
 # Cartesian product of tool choices across steps for each pathway.
 # Each combo is one fully-specified production chain from log to output form.
 # 79 combos total across all pathways.
+#
+# Tool self-consumption. Every powered tool runs on gasified chunks, burning
+# 1/eroi kg of chunk fuel per kg of wood it processes. Every step of a combo
+# processes the same mass, so the combo burns fuel_per_kg = sum(1/eroi_i) over
+# its powered steps (manual steps, eroi NA, burn none) -- a closed form, no
+# iteration needed: delivering D net needs D / (1 - fuel_per_kg) gross, the sum
+# of the fuel-for-the-fuel series. Chunk combos draw that fuel from their own
+# output, so their step_tputs and bottleneck_kg_hr are NET: per-unit kg/hr x
+# (1 - fuel_per_kg), i.e. kg delivered per tool-hour. Strip combos stay gross;
+# simulate() charges their fuel to chunk demand instead (strips aren't
+# gasifier fuel).
 
 build_combos <- function(pathways) {
   pathway_ids <- unique(pathways$pathway_id)
@@ -958,12 +984,14 @@ build_combos <- function(pathways) {
     combos_pw %>%
       rowwise() %>%
       mutate(
+        fuel_per_kg      = sum(1 / c_across(all_of(eroi_cols)), na.rm = TRUE),
+        net_factor       = if (output_form == "chunks") 1 - fuel_per_kg else 1,
         tool_ids         = paste(c_across(all_of(tool_cols)), collapse = "|"),
-        step_tputs       = paste(round(c_across(all_of(tput_cols)), 2), collapse = "|"),
+        step_tputs       = paste(round(c_across(all_of(tput_cols)) * net_factor, 2), collapse = "|"),
         # Not rounded (unlike step_tputs) so eroi_model.R can round once at the
         # end; NA steps render as the literal "NA", which as.numeric() reads back.
         step_erois       = paste(c_across(all_of(eroi_cols)), collapse = "|"),
-        bottleneck_kg_hr = min(c_across(all_of(tput_cols))),
+        bottleneck_kg_hr = min(c_across(all_of(tput_cols))) * net_factor,
         short_codes      = paste(TOOL_SHORT_CODES[c_across(all_of(tool_cols))],
                                  collapse = "_"),
         global_combo_id  = paste0(pid, "_", short_codes),
@@ -972,10 +1000,14 @@ build_combos <- function(pathways) {
       ) %>%
       ungroup() %>%
       select(global_combo_id, pathway_id, output_form,
-             tool_ids, step_tputs, step_erois, bottleneck_kg_hr)
+             tool_ids, step_tputs, step_erois, bottleneck_kg_hr, fuel_per_kg, net_factor)
   })
-  
-  bind_rows(combo_list)
+
+  combos <- bind_rows(combo_list)
+  if (any(combos$net_factor <= 0))
+    stop("Combo(s) burn at least as much fuel as they produce: ",
+         paste(combos$global_combo_id[combos$net_factor <= 0], collapse = ", "))
+  combos
 }
 
 # =============================================================================
@@ -1097,7 +1129,8 @@ rank_combos <- function(combos, cm, tool_rem, month_rem, fleet_units, strategy) 
   #
   # chain_kg_per_hr: kg produced per hour of "chain" pool consumed. A
   # chain-hour is wear regardless of how much wood that hour cuts, so this is
-  # just the chainsaw step's own gross_kg_hr (plain bucking is ~5-13x faster
+  # just the chainsaw step's own kg/hr -- net of the combo's fuel for chunk
+  # combos, see build_combos() (plain bucking is ~5-13x faster
   # per chain-hour than disc-bucking or slabbing -- milling boards with a
   # chainsaw is slow). Combos with no chainsaw step at all (P5, wood chipper)
   # consume zero chain-hours and rank above everything else, since Inf sorts
@@ -1150,7 +1183,7 @@ dead_combos <- function(cm, tool_rem) {
 #                         for chunk-only runs. All other named sectors contribute
 #                         chunk demand and are ramp-limited.
 #                         Example:
-#                           c(transport   = "food_transport_only",
+#                           c(trucks      = "food_transport_only",
 #                             farm_gate   = "sector_farm_gate",
 #                             electricity = "sector_electricity_5elec",
 #                             water       = "sector_water",
@@ -1209,14 +1242,22 @@ dead_combos <- function(cm, tool_rem) {
 #     trucks first then steepest-slope first. Each ramps linearly to its
 #     ceiling, then the next begins.
 #   Strips: full "heat" sector demand from month 1 (not ramp-limited).
-#     Zero if "heat" is not in sectors.
+#     Zero if "heat" is not in sectors. The heat row's own chunk demand (fuel
+#     for felling and hauling the heating wood) is added to chunk demand,
+#     flat from month 1.
+#   Tool fuel: chunk output is net of the fuel the chunk combos' own tools
+#     burn (see build_combos()). The fuel strip combos burn is made as extra
+#     chunks after the month's strips, and counts toward chunk sufficiency.
 #
 # Returns a wide tibble (one row per month) with:
 #   month, run_label, strategy
 #   kg_ceiling_chunks               — total chunk ceiling (constant)
-#   kg_target_chunks, kg_target_strips
+#   kg_target_chunks, kg_target_strips  (final demand; excludes tool fuel)
 #   kg_stockpiled_chunks, kg_stockpiled_strips  (start-of-month carry-in)
-#   kg_produced_chunks, kg_produced_strips
+#   kg_produced_chunks, kg_produced_strips  (chunks net of their own tools'
+#                                     fuel, including the strip-fuel chunks)
+#   kg_tool_fuel_chunks, kg_tool_fuel_strips  (chunk fuel burned by chunk /
+#                                     strip combos' tools)
 #   production_sufficient
 #   n_dead_combos
 #   active_ramp_sector    — sector currently ramping ("delay" / "complete")
@@ -1289,16 +1330,19 @@ simulate <- function(sectors,
   chunks_ceiling_kg_yr   <- sum(sector_ramps$ceiling_kg_yr)
   chunks_ceiling_monthly <- chunks_ceiling_kg_yr / 12
 
-  # Strip demand: from the "heat" scenario if supplied, else zero.
-  monthly_demand_strips <- if ("heat" %in% names(sectors)) {
+  # Strip demand: from the "heat" scenario if supplied, else zero. The heat
+  # row also carries chunk demand: the chunk fuel for felling and hauling the
+  # heating wood (the workbook's harvest/transport uplift on strips). It is
+  # flat from month 1, like the strips it supports, and not ramped.
+  heat_row <- NULL
+  if ("heat" %in% names(sectors)) {
     heat_row <- data$scenarios %>%
       filter(scenario_id == sectors[["heat"]]) %>% slice(1)
     if (nrow(heat_row) == 0)
       stop("Heat scenario '", sectors[["heat"]], "' not found in scenarios CSV.")
-    heat_row$kg_yr_strips / 12
-  } else {
-    0
   }
+  monthly_demand_strips <- if (is.null(heat_row)) 0 else heat_row$kg_yr_strips / 12
+  monthly_heat_chunks   <- if (is.null(heat_row)) 0 else coalesce(heat_row$kg_yr_chunks, 0) / 12
 
   # --------------------------------------------------------------------------
   # Initialise state
@@ -1385,6 +1429,7 @@ simulate <- function(sectors,
 
       min(cumulative, chunks_ceiling_monthly)
     }
+    monthly_demand_chunks <- monthly_demand_chunks + monthly_heat_chunks
 
     # ---- 3. Production targets ---------------------------------------------
 
@@ -1393,10 +1438,12 @@ simulate <- function(sectors,
 
     # ---- 4. Initialise monthly accumulators --------------------------------
 
-    produced_chunks <- 0
-    produced_strips <- 0
-    combo_states    <- setNames(rep("idle", nrow(combos)), combos$global_combo_id)
-    combo_kg        <- setNames(rep(0,      nrow(combos)), combos$global_combo_id)
+    produced_chunks  <- 0
+    produced_strips  <- 0
+    fuel_chunk_tools <- 0   # chunk fuel burned by chunk combos (already netted out)
+    fuel_strip_tools <- 0   # chunk fuel burned by strip combos (produced in pass 3)
+    combo_states     <- setNames(rep("idle", nrow(combos)), combos$global_combo_id)
+    combo_kg         <- setNames(rep(0,      nrow(combos)), combos$global_combo_id)
 
     # Fleet-hours each tool has used so far THIS month, shared across the
     # chunks and strips loops below (same physical fleet either way). Resets
@@ -1413,10 +1460,16 @@ simulate <- function(sectors,
     # looking viable (guards the loop against re-picking them forever).
     blocked <- character(0)
 
-    # ---- 5. Production loop (chunks then strips) ---------------------------
+    # ---- 5. Production loop (chunks, strips, then the strips' tool fuel) ----
+    # Every tool runs on gasified chunks. Chunk combos' rates are already net
+    # of their own fuel (build_combos()); the chunks the strip combos burn are
+    # only known once this month's strips are made, so a third pass produces
+    # them, after the month's chunk and strip targets have had the tools.
 
-    for (output_type in c("chunks", "strips")) {
-      target_remaining <- if (output_type == "chunks") target_chunks else target_strips
+    for (pass in c("chunks", "strips", "strip_fuel")) {
+      output_type      <- if (pass == "strips") "strips" else "chunks"
+      target_remaining <- switch(pass, chunks = target_chunks, strips = target_strips,
+                                 strip_fuel = fuel_strip_tools)
       if (target_remaining <= 0) next
 
       while (target_remaining > 0) {
@@ -1474,8 +1527,13 @@ simulate <- function(sectors,
           kg_this_combo <- kg_this_combo * shortfall
         }
 
-        if (output_type == "chunks") produced_chunks <- produced_chunks + kg_this_combo
-        else                         produced_strips  <- produced_strips  + kg_this_combo
+        if (output_type == "chunks") {
+          produced_chunks  <- produced_chunks  + kg_this_combo
+          fuel_chunk_tools <- fuel_chunk_tools + kg_this_combo * combo$fuel_per_kg / combo$net_factor
+        } else {
+          produced_strips  <- produced_strips  + kg_this_combo
+          fuel_strip_tools <- fuel_strip_tools + kg_this_combo * combo$fuel_per_kg
+        }
 
         target_remaining  <- target_remaining - kg_this_combo
         combo_states[cid] <- "contributing"
@@ -1497,8 +1555,11 @@ simulate <- function(sectors,
     stockpile_chunks_som <- stockpile_chunks
     stockpile_strips_som <- stockpile_strips
 
+    # Chunks needed this month: final demand plus the strip combos' fuel.
+    chunk_need <- monthly_demand_chunks + fuel_strip_tools
+
     stockpile_chunks <- stockpile_chunks + produced_chunks -
-      min(stockpile_chunks + produced_chunks, monthly_demand_chunks)
+      min(stockpile_chunks + produced_chunks, chunk_need)
     stockpile_strips <- stockpile_strips  + produced_strips -
       min(stockpile_strips  + produced_strips,  monthly_demand_strips)
 
@@ -1510,7 +1571,7 @@ simulate <- function(sectors,
     # equality, when production actually met (or is meant to be read as
     # having met) demand.
     production_sufficient <-
-      (stockpile_chunks_som + produced_chunks >= monthly_demand_chunks * (1 - FLOAT_TOL)) &&
+      (stockpile_chunks_som + produced_chunks >= chunk_need * (1 - FLOAT_TOL)) &&
       (stockpile_strips_som  + produced_strips  >= monthly_demand_strips  * (1 - FLOAT_TOL))
 
     # ---- 9. Assemble audit row ---------------------------------------------
@@ -1522,13 +1583,15 @@ simulate <- function(sectors,
         month                 = month,
         run_label             = run_label,
         strategy              = strategy,
-        kg_ceiling_chunks     = chunks_ceiling_monthly,
+        kg_ceiling_chunks     = chunks_ceiling_monthly + monthly_heat_chunks,
         kg_target_chunks      = monthly_demand_chunks,
         kg_target_strips      = monthly_demand_strips,
         kg_stockpiled_chunks  = stockpile_chunks_som,
         kg_stockpiled_strips  = stockpile_strips_som,
         kg_produced_chunks    = produced_chunks,
         kg_produced_strips    = produced_strips,
+        kg_tool_fuel_chunks   = fuel_chunk_tools,
+        kg_tool_fuel_strips   = fuel_strip_tools,
         production_sufficient = production_sufficient,
         n_dead_combos         = n_dead_combos,
         active_ramp_sector    = active_ramp_sector_val,
@@ -1630,13 +1693,42 @@ analysis_end_month <- function(sim_result, buffer_months = 5) {
   min(max(end, ramp_complete_month(sim_result)), max(sim_result$month))
 }
 
+# Approximate width of one character of geom_text() at `size` (mm), in x-axis
+# data units, on a panel `panel_width_in` inches wide spanning `x_span` units
+# -- close enough to tell whether two labels would overlap without opening a
+# graphics device.
+text_units_per_char <- function(size, x_span, panel_width_in) {
+  0.62 * size / 25.4 * x_span / panel_width_in
+}
+
+# Row (0 = top) for each of a set of labels centred at x, so that labels whose
+# text would overlap drop to the next row down instead of printing on top of
+# each other -- the ramp bands are often far narrower than the sector names
+# written over them. x is nudged right where needed to keep the first label
+# inside the panel. Returns a tibble of x and tier, in input order.
+label_tiers <- function(x, label, units_per_char, x_min = 0) {
+  half    <- (nchar(label) + 1) * units_per_char / 2
+  x       <- pmax(x, x_min + half)
+  tier    <- integer(length(x))
+  row_end <- numeric(0)
+  for (i in order(x)) {
+    free    <- which(row_end <= x[i] - half[i])
+    t       <- if (length(free) > 0) free[1] else length(row_end) + 1
+    row_end[t] <- x[i] + half[i]
+    tier[i] <- t - 1L
+  }
+  tibble(x = x, tier = tier)
+}
+
 # =============================================================================
 # 10. PLOT RESULTS
 # =============================================================================
 # Saves up to four PNGs:
 #
 #   <run_label>_<strategy>_production.png      monthly production, ramp bands
-#   <run_label>_<strategy>_ramp.png            stacked sector demand chart
+#   <run_label>_<strategy>_ramp.png            stacked sector demand chart, with
+#                                              the simulated tool fuel as a wedge
+#                                              on top
 #   <run_label>_<strategy>_chunks_stockpile.png  (only if production_multiplier > 1)
 #   <run_label>_<strategy>_strips_stockpile.png  (only if strips > 0 and mult > 1)
 #
@@ -1676,7 +1768,7 @@ plot_results <- function(result, out_dir = ".",
         xmin  = sector_start,
         xmax  = sector_start + ramp_months,
         fill  = coalesce(fill_col, "grey70"),
-        label = coalesce(display_name, sector)
+        label = coalesce(display_name, str_to_sentence(str_replace_all(sector, "_", " ")))
       )
     
     delay_band <- tibble(xmin = 0, xmax = ramp_delay,
@@ -1730,12 +1822,30 @@ plot_results <- function(result, out_dir = ".",
 
     type_colours <- c(Chunks = COL_CHUNKS, Strips_scaled = COL_STRIPS)
 
-    # Direct label at each series' tallest bar instead of a legend.
+    # Direct label instead of a legend, above the middle of each series'
+    # plateau (months within 1% of its peak) rather than its first peak month:
+    # strips peak from month 1, which put their label among the band labels.
     series_labels <- prod_data %>%
       group_by(type) %>%
-      slice_max(kg, n = 1, with_ties = FALSE) %>%
+      filter(kg >= 0.99 * max(kg, na.rm = TRUE)) %>%
+      slice(ceiling(n() / 2)) %>%
       ungroup() %>%
       mutate(label = recode(type, Chunks = "Chunks", Strips_scaled = "Strips"))
+
+    # Ramp-band labels, stacked into rows where they would overlap (the early
+    # bands are a few months wide on a 5-year axis); the top margin grows by
+    # one text row per extra row so the stack stays clear of the bars.
+    band_labels <- NULL
+    n_tiers     <- 1
+    if (!is.null(bands)) {
+      band_labels <- bands %>%
+        filter(label != "Complete") %>%
+        mutate(mid = pmin((xmin + xmax) / 2, plot_end))
+      tiers <- label_tiers(band_labels$mid, band_labels$label,
+                           text_units_per_char(3, plot_end, panel_width_in = 9.5))
+      band_labels <- band_labels %>% mutate(mid = tiers$x, tier = tiers$tier)
+      n_tiers     <- max(band_labels$tier) + 1
+    }
 
     p <- ggplot(prod_data, aes(x = month))
 
@@ -1770,13 +1880,13 @@ plot_results <- function(result, out_dir = ".",
     p <- p +
       scale_x_continuous(breaks = seq(0, plot_end, by = 6), expand = c(0, 0)) +
       scale_y_continuous(
-        name   = "Chunks Produced (kg/Month)",
-        labels = scales::label_scientific(),
-        expand = expansion(mult = c(0, 0.12)),
+        name   = "Chunks Produced (Mt/Month)",
+        labels = scales::label_number(scale = 1e-9),
+        expand = expansion(mult = c(0, 0.12 + 0.07 * (n_tiers - 1))),
         sec.axis = if (has_strips && sf != 1)
           sec_axis(~ . / sf,
-                   name   = "Strips Produced (kg/Month)",
-                   labels = scales::label_scientific())
+                   name   = "Strips Produced (Mt/Month)",
+                   labels = scales::label_number(scale = 1e-9))
         else
           waiver()
       ) +
@@ -1785,14 +1895,11 @@ plot_results <- function(result, out_dir = ".",
       theme(axis.title.y.right = element_text(colour = COL_STRIPS),
             axis.text.y.right  = element_text(colour = COL_STRIPS))
 
-    if (!is.null(bands)) {
-      band_labels <- bands %>%
-        filter(label != "Complete") %>%
-        mutate(mid = pmin((xmin + xmax) / 2, plot_end))
+    if (!is.null(band_labels)) {
       p <- p + geom_text(
         data = band_labels,
-        aes(x = mid, y = Inf, label = label),
-        inherit.aes = FALSE, vjust = 1.4, hjust = 0.5,
+        aes(x = mid, y = Inf, label = label, vjust = 1.4 + 1.3 * tier),
+        inherit.aes = FALSE, hjust = 0.5,
         size = 3, colour = "grey30", fontface = "bold")
     }
 
@@ -1830,7 +1937,7 @@ plot_results <- function(result, out_dir = ".",
       mutate(
         display_name = coalesce(
           SECTOR_META$display_name[match(sector, SECTOR_META$sector)],
-          sector
+          str_to_sentence(str_replace_all(sector, "_", " "))
         ),
         fill_col = sector_colours[sector],
         line_col = sector_colours[sector]
@@ -1848,27 +1955,78 @@ plot_results <- function(result, out_dir = ".",
     total_demand <- ramp_long %>%
       group_by(month) %>%
       summarise(total = sum(demand_kg_month), .groups = "drop")
-    
+
+    # Tool fuel (self-consumption, see build_combos()) as a wedge on top of
+    # final demand: the chunks the chunk and strip combos' tools burned, as
+    # simulated. It ends with production after the first shortfall, so that
+    # month is marked. The dark line is then final demand plus tool fuel.
+    COL_FUEL   <- OKABE_ITO[6]
+    COL_FAIL   <- "#D55E00"   # vermillion, as on the production chart
+    fuel <- NULL
+    if (all(c("kg_tool_fuel_chunks", "kg_tool_fuel_strips") %in% names(result))) {
+      fuel <- result %>%
+        filter(month <= max_month) %>%
+        transmute(month,
+                  base = kg_target_chunks,
+                  top  = kg_target_chunks + kg_tool_fuel_chunks + kg_tool_fuel_strips)
+      total_demand <- fuel %>% transmute(month, total = top)
+    }
+    fuel_label <- if (!is.null(fuel) && any(fuel$top > fuel$base))
+      fuel %>% slice_max(top - base, n = 1, with_ties = FALSE)
+    first_fail <- if (any(!result$production_sufficient))
+      min(result$month[!result$production_sufficient]) else NA
+
     phase_starts <- sector_ramps %>%
       mutate(
         display_name = coalesce(
           SECTOR_META$display_name[match(sector, SECTOR_META$sector)],
-          sector
+          str_to_sentence(str_replace_all(sector, "_", " "))
         ),
-        line_col = sector_colours[sector]
+        line_col = sector_colours[sector],
+        label_x  = sector_start + ramp_months / 2
       )
-    
+
+    # Stack labels into rows where they would overlap; see label_tiers().
+    tiers        <- label_tiers(phase_starts$label_x, phase_starts$display_name,
+                                text_units_per_char(3.2, max_month, panel_width_in = 10))
+    phase_starts <- phase_starts %>% mutate(label_x = tiers$x, tier = tiers$tier)
+    n_tiers      <- max(phase_starts$tier) + 1
+
     fill_vals <- ramp_long %>%
       mutate(display_name = as.character(display_name)) %>%
       distinct(display_name, fill_col) %>%
       { setNames(.$fill_col, .$display_name) }
     
+    # Sectors stack in deployment order, the first at the bottom, so each
+    # new sector adds on top of the ones already running.
     p <- ggplot() +
       geom_area(
         data    = ramp_long,
         mapping = aes(x = month, y = demand_kg_month,
                       fill = display_name, colour = display_name),
-        position = "stack", alpha = 0.55, linewidth = 0.4) +
+        position = position_stack(reverse = TRUE), alpha = 0.55, linewidth = 0.4)
+    if (!is.null(fuel))
+      p <- p +
+        geom_ribbon(data = fuel, mapping = aes(x = month, ymin = base, ymax = top),
+                    fill = COL_FUEL, alpha = 0.85)
+    # The wedge is thin, so its label sits up and to the left, in the empty
+    # space above the curve, with a leader to the wedge's thickest month.
+    y_top <- max(total_demand$total)
+    if (!is.null(fuel_label))
+      p <- p +
+        geom_text_repel(data = fuel_label, mapping = aes(x = month, y = (base + top) / 2),
+                        label = "Tool fuel", colour = COL_FUEL, size = 3.2,
+                        fontface = "bold", nudge_x = -0.08 * max_month,
+                        nudge_y = 0.15 * y_top, segment.colour = COL_FUEL,
+                        segment.size = 0.3, seed = 1)
+    # Shortfall marker stops just above the curve, below the sector labels
+    if (!is.na(first_fail) && first_fail <= max_month)
+      p <- p +
+        annotate("segment", x = first_fail, xend = first_fail, y = 0, yend = 1.03 * y_top,
+                 colour = COL_FAIL, linewidth = 0.8, linetype = "dashed") +
+        annotate("text", x = first_fail, y = 1.03 * y_top, label = "First shortfall",
+                 colour = COL_FAIL, size = 3, fontface = "bold", vjust = -0.4)
+    p <- p +
       geom_line(
         data    = total_demand,
         mapping = aes(x = month, y = total),
@@ -1879,19 +2037,19 @@ plot_results <- function(result, out_dir = ".",
         colour = "grey50", linetype = "dashed", linewidth = 0.5) +
       geom_text(
         data    = phase_starts,
-        mapping = aes(x = sector_start + ramp_months / 2, y = Inf,
-                      label = display_name),
-        colour = "grey30", vjust = 1.4, hjust = 0.5,
+        mapping = aes(x = label_x, y = Inf, label = display_name,
+                      vjust = 1.4 + 1.3 * tier),
+        colour = "grey30", hjust = 0.5,
         size = 3.2, fontface = "bold", show.legend = FALSE) +
       annotate("rect", xmin = 0, xmax = ramp_delay,
                ymin = -Inf, ymax = Inf, fill = "grey80", alpha = 0.25) +
       scale_fill_manual(values = fill_vals, name = NULL) +
       scale_colour_manual(values = fill_vals, name = NULL) +
       scale_x_continuous(breaks = seq(0, max_month, by = 6), expand = c(0, 0)) +
-      scale_y_continuous(labels = scales::label_scientific(),
-                         expand = expansion(mult = c(0, 0.12))) +
+      scale_y_continuous(labels = scales::label_number(scale = 1e-9),
+                         expand = expansion(mult = c(0, 0.16 + 0.07 * (n_tiers - 1)))) +
       labs(subtitle = scenario_subtitle(run_label, strategy),
-           x = "Month", y = "Chunk Demand (kg/Month)") +
+           x = "Month", y = "Chunk Demand (Mt/Month)") +
       theme_chart()
 
     fname <- file.path(out_dir, paste0(safe_label, "_", strategy, "_ramp.png"))
@@ -1929,8 +2087,8 @@ plot_results <- function(result, out_dir = ".",
 
     # Which fuel this panel is for is stated in the y-axis titles themselves
     # rather than a subtitle, which is reserved for the scenario shown.
-    stock_label <- if (type_label == "chunks") "Chunks Stockpile (kg)" else "Strips Stockpile (kg)"
-    prod_label  <- if (type_label == "chunks") "Chunks Production / Demand (kg)" else "Strips Production / Demand (kg)"
+    stock_label <- if (type_label == "chunks") "Chunks Stockpile (Mt)" else "Strips Stockpile (Mt)"
+    prod_label  <- if (type_label == "chunks") "Chunks Production / Demand (Mt)" else "Strips Production / Demand (Mt)"
 
     COL_STOCK  <- OKABE_ITO[1]
     COL_DEMAND <- OKABE_ITO[2]
@@ -1964,10 +2122,10 @@ plot_results <- function(result, out_dir = ".",
       ) +
       scale_x_continuous(expand = expansion(mult = c(0.02, 0.12))) +
       scale_y_continuous(
-        labels   = scales::label_scientific(),
+        labels   = scales::label_number(scale = 1e-9),
         name     = stock_label,
         expand   = expansion(mult = c(0, 0.15)),
-        sec.axis = sec_axis(~ . / sf, name = prod_label, labels = scales::label_scientific())) +
+        sec.axis = sec_axis(~ . / sf, name = prod_label, labels = scales::label_number(scale = 1e-9))) +
       labs(subtitle = scenario_subtitle(run_label, strategy), x = "Month") +
       theme_chart() +
       theme(axis.title.y.left  = element_text(colour = COL_STOCK),
@@ -2018,7 +2176,7 @@ plot_results <- function(result, out_dir = ".",
 #   # Reference 5-sector run with fleet attrition (the default), the same
 #   # run on the old constant-fleet model, and with no stripping of idle
 #   # tools for parts (see section 4b)
-#   sectors <- c(transport = "food_transport", farm_gate = "farm_gate",
+#   sectors <- c(trucks = "food_transport", farm_gate = "farm_gate",
 #                electricity = "electricity_5", water = "water", heat = "heat")
 #   fleet  <- simulate(sectors, "chain_preserving_labour_first", dat)
 #   old    <- simulate(sectors, "chain_preserving_labour_first", dat, attrition = FALSE)
@@ -2026,7 +2184,7 @@ plot_results <- function(result, out_dir = ".",
 #
 #   # Chunks + strips + 5% electricity
 #   result <- simulate(
-#     sectors  = c(transport   = "food_transport_only",
+#     sectors  = c(trucks      = "food_transport_only",
 #                  farm_gate   = "sector_farm_gate",
 #                  electricity = "sector_electricity_5elec",
 #                  water       = "sector_water",
@@ -2039,7 +2197,7 @@ plot_results <- function(result, out_dir = ".",
 #
 #   # Chunks only, no heating, no electricity
 #   result2 <- simulate(
-#     sectors  = c(transport = "food_transport_only",
+#     sectors  = c(trucks    = "food_transport_only",
 #                  farm_gate = "sector_farm_gate"),
 #     strategy = "longevity_first",
 #     data     = dat,

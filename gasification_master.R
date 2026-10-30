@@ -1,7 +1,7 @@
 ### Master Wood gasification script
 setwd("C:/Users/BursonTimothyD/Desktop/R/Woodchipping")
 
-scenario_sectors = c(transport    = "food_transport",
+scenario_sectors = c(trucks       = "food_transport",
                      farm_gate    = "farm_gate",
                      electricity  = "electricity_5",
                      water        = "water",
@@ -45,6 +45,11 @@ source("wood_gasification_model_0721.R")
       write.csv(combo_eroi,   "combo_eroi.csv",   row.names = FALSE)
       write.csv(pathway_eroi, "pathway_eroi.csv", row.names = FALSE)
 
+      # Wood the tools themselves burn (self-consumption), by pathway and month
+      fuel_df <- compute_tool_fuel_over_time(result, dat)
+      plot_tool_fuel(fuel_df)
+      write.csv(fuel_df, "tool_fuel_monthly.csv", row.names = FALSE)
+
 ###--- Part 3: Compute tool wearing     
       source("wear_sensitivity_model.R")
          wear_df <- compute_component_wear_over_time(result, dat)
@@ -59,6 +64,7 @@ source("wood_gasification_model_0721.R")
            strategy = scenario_strategy
          )
          plot_life_sensitivity_sweep(sweep_df)
+         write.csv(sweep_df, "life_sensitivity_sweep.csv", row.names = FALSE)
 
 ###--- Part 3b: Fleet attrition (who leaves the fleet when) and how the
 ###    result compares with the old constant-fleet model and with the
