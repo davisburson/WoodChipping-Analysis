@@ -21,7 +21,22 @@ source("wood_gasification_model_0721.R")
     )
 
    plot_results(result)
-   
+
+###--- Part 1b: Final demand over time for the scenario ladder (no simulation)
+
+   food_sectors <- c(trucks = "food_transport", farm_gate = "farm_gate")
+   demand_ladder <- list(
+     "S01 Food production & transport" = food_sectors,
+     "S02 S01 + heating"               = c(food_sectors, heat = "heat"),
+     "S03 S02 + water treatment"       = c(food_sectors, water = "water", heat = "heat"),
+     "S04 S03 + 5% electricity"        = c(food_sectors, electricity = "electricity_5",
+                                           water = "water", heat = "heat"),
+     "S05 S03 + 10% electricity"       = c(food_sectors, electricity = "electricity_10",
+                                           water = "water", heat = "heat"))
+   ladder_demand <- scenario_demand_over_time(demand_ladder, dat)
+   plot_scenario_demand(ladder_demand, "chunks")
+   plot_scenario_demand(ladder_demand, "total")
+
 ###--- Part 2: Determine Labour costs
    
    source("labour_hours_model.R")

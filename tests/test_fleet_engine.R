@@ -149,4 +149,13 @@ totals <- vapply(c(10, 25, 50, 100), function(b)
   make_fleet_engine(tools, PARAMS, BIG_MONTH, n_bins = b)$run("saw", Inf), numeric(1))
 stopifnot(all(abs(totals / totals[4] - 1) < 1e-9))
 
+# --- 12. A request that underflows per unit returns instead of looping ----------
+# 1e-319 h over 70M units is 0 h each in double precision; this used to spin
+# forever (it hung simulate() on food + transport + heat in month 22).
+tools <- fleet_tools(tool_id = "saw", component = "chain", installed_base_med = 7e7,
+                     component_life_hrs = 10, spare_units = 0)
+eng <- make_fleet_engine(tools, PARAMS, 300)
+stopifnot(eng$deliverable("saw", 1e-319) == 1e-319, eng$run("saw", 1e-319) == 1e-319)
+eng$check()
+
 cat("All fleet engine tests passed.\n")

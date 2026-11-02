@@ -357,7 +357,10 @@ compute_sector_ramps <- function(sectors, scenarios, params) {
   })
   
   result <- bind_rows(rows)
-  
+  if (nrow(result) == 0)   # heat only: no chunk sector ramps
+    result <- tibble(sector = character(), scenario_id = character(), type = character(),
+                     ceiling_kg_yr = numeric(), ramp_rate_kg_month = numeric())
+
   # Order: trucks first (paper-mandated), then descending ramp_rate_kg_month.
   # Steepest slope first is conservative for tool longevity: front-loading
   # the heaviest consumers stresses the fleet earliest, giving a lower bound.
@@ -370,6 +373,71 @@ compute_sector_ramps <- function(sectors, scenarios, params) {
       ramp_months  = ceiling_kg_yr / 12 / ramp_rate_kg_month,
       sector_start = RAMP_DELAY_MONTHS + cumsum(lag(ramp_months, default = 0))
     )
+}
+
+# Chunk demand from the ramped sectors in a given month. Sectors deploy one
+# after another once the delay is over, each ramping linearly from 0 to its
+# ceiling over its ramp_months. Returns the demand (kg/month), the sector
+# ramping that month ("delay" before any has started, "complete" once all
+# have) and its progress (0-1). Shared by simulate() and
+# scenario_demand_over_time().
+ramp_chunk_demand <- function(month, sector_ramps, ramp_delay_months = RAMP_DELAY_MONTHS) {
+  months_since_delay <- max(0L, month - ramp_delay_months)
+  if (months_since_delay == 0) return(list(kg = 0, sector = "delay", progress = 0))
+
+  ceiling_monthly <- sum(sector_ramps$ceiling_kg_yr) / 12
+  cumulative <- 0
+  remaining  <- months_since_delay
+  for (i in seq_len(nrow(sector_ramps))) {
+    sr <- sector_ramps[i, ]
+    sector_monthly <- sr$ceiling_kg_yr / 12
+
+    if (remaining >= sr$ramp_months) {
+      cumulative <- cumulative + sector_monthly
+      remaining  <- remaining - sr$ramp_months
+    } else {
+      fraction <- remaining / sr$ramp_months
+      return(list(kg = min(cumulative + sector_monthly * fraction, ceiling_monthly),
+                  sector = sr$sector, progress = fraction))
+    }
+  }
+  list(kg = min(cumulative, ceiling_monthly), sector = "complete", progress = 1)
+}
+
+# Demand that comes with the heat sector, flat from month 1 rather than
+# ramped: strips, plus the chunk fuel for felling and hauling the heating wood
+# (the heat row's kg_yr_chunks, the workbook's harvest/transport uplift on
+# strips). kg/month; zero without a heat sector.
+heat_demand <- function(sectors, scenarios) {
+  if (!"heat" %in% names(sectors)) return(c(strips = 0, chunks = 0))
+  row <- scenarios %>% filter(scenario_id == sectors[["heat"]]) %>% slice(1)
+  if (nrow(row) == 0)
+    stop("Heat scenario '", sectors[["heat"]], "' not found in scenarios CSV.")
+  c(strips = row$kg_yr_strips / 12, chunks = coalesce(row$kg_yr_chunks, 0) / 12)
+}
+
+# Final demand per month (kg, before tool fuel) for several sector sets,
+# without running the production loop -- the same ramp and heat demand
+# simulate() uses. `scenarios` is a named list of sector vectors, as passed to
+# simulate(); its names label the result, in that order. ramp_end is the
+# (fractional) month the last sector finishes ramping; 0 for heat alone.
+scenario_demand_over_time <- function(scenarios, data, max_months = MAX_MONTHS,
+                                      ramp_delay_months = RAMP_DELAY_MONTHS) {
+  bind_rows(lapply(names(scenarios), function(lab) {
+    s      <- scenarios[[lab]]
+    sr     <- compute_sector_ramps(s, data$scenarios, data$params)
+    heat   <- heat_demand(s, data$scenarios)
+    chunks <- vapply(seq_len(max_months),
+                     function(m) ramp_chunk_demand(m, sr, ramp_delay_months)$kg,
+                     numeric(1)) + heat[["chunks"]]
+    tibble(scenario  = lab,
+           month     = seq_len(max_months),
+           kg_chunks = chunks,
+           kg_strips = heat[["strips"]],
+           kg_total  = chunks + heat[["strips"]],
+           ramp_end  = if (nrow(sr) > 0) ramp_delay_months + sum(sr$ramp_months) else 0)
+  })) %>%
+    mutate(scenario = factor(scenario, levels = names(scenarios)))
 }
 
 # =============================================================================
@@ -859,6 +927,11 @@ make_fleet_engine <- function(tools, params, hours_per_month,
       h_cap <- hours_per_month * fleet_duty(t) - h_used[[t]]
       if (h_cap <= 1e-12) break
       need  <- (hours - delivered) / n_t
+      # A request too small to register per unit underflows to 0 here (a
+      # round-off residual of a month's target, halved ~16 orders of magnitude
+      # per combo pick, can reach ~1e-319 h). It is met as far as the
+      # arithmetic can tell; without this, dt = 0 and the loop never ends.
+      if (need <= 0) { delivered <- hours; break }
 
       e_w <- (1 - off[ks]) * cell_hrs[wc]
       e_b <- if (length(bc)) (1 - boff[[bc]]) * cell_hrs[[bc]] * sum(batt[[bc]]) / n_t else Inf
@@ -1330,19 +1403,11 @@ simulate <- function(sectors,
   chunks_ceiling_kg_yr   <- sum(sector_ramps$ceiling_kg_yr)
   chunks_ceiling_monthly <- chunks_ceiling_kg_yr / 12
 
-  # Strip demand: from the "heat" scenario if supplied, else zero. The heat
-  # row also carries chunk demand: the chunk fuel for felling and hauling the
-  # heating wood (the workbook's harvest/transport uplift on strips). It is
-  # flat from month 1, like the strips it supports, and not ramped.
-  heat_row <- NULL
-  if ("heat" %in% names(sectors)) {
-    heat_row <- data$scenarios %>%
-      filter(scenario_id == sectors[["heat"]]) %>% slice(1)
-    if (nrow(heat_row) == 0)
-      stop("Heat scenario '", sectors[["heat"]], "' not found in scenarios CSV.")
-  }
-  monthly_demand_strips <- if (is.null(heat_row)) 0 else heat_row$kg_yr_strips / 12
-  monthly_heat_chunks   <- if (is.null(heat_row)) 0 else coalesce(heat_row$kg_yr_chunks, 0) / 12
+  # Strip demand, plus the heat row's chunk demand (fuel for felling and
+  # hauling the heating wood), both flat from month 1: see heat_demand().
+  heat <- heat_demand(sectors, data$scenarios)
+  monthly_demand_strips <- heat[["strips"]]
+  monthly_heat_chunks   <- heat[["chunks"]]
 
   # --------------------------------------------------------------------------
   # Initialise state
@@ -1387,49 +1452,12 @@ simulate <- function(sectors,
     eng$start_month()
     audit_som <- eng$audit()
 
-    # ---- 2. Chunk demand this month (ramped) --------------------------------
-    # Sectors deploy sequentially after the delay period: trucks first, then
-    # remaining sectors in order of steepest ramp slope. Each ramps linearly
-    # from 0 to its ceiling over ramp_months, then the next begins.
+    # ---- 2. Chunk demand this month (ramped; see ramp_chunk_demand()) -------
 
-    months_since_delay     <- max(0L, month - ramp_delay_months)
-    active_ramp_sector_val <- "delay"
-    ramp_progress_val      <- 0
-
-    monthly_demand_chunks <- if (months_since_delay == 0) {
-      0
-    } else {
-      cumulative  <- 0
-      remaining   <- months_since_delay
-      found       <- FALSE
-
-      for (i in seq_len(nrow(sector_ramps))) {
-        sr <- sector_ramps[i, ]
-        sector_monthly <- sr$ceiling_kg_yr / 12
-
-        if (remaining >= sr$ramp_months) {
-          cumulative <- cumulative + sector_monthly
-          remaining  <- remaining - sr$ramp_months
-        } else {
-          fraction   <- remaining / sr$ramp_months
-          cumulative <- cumulative + sector_monthly * fraction
-          remaining  <- 0
-
-          active_ramp_sector_val <- sr$sector
-          ramp_progress_val      <- fraction
-          found                  <- TRUE
-          break
-        }
-      }
-
-      if (!found) {
-        active_ramp_sector_val <- "complete"
-        ramp_progress_val      <- 1
-      }
-
-      min(cumulative, chunks_ceiling_monthly)
-    }
-    monthly_demand_chunks <- monthly_demand_chunks + monthly_heat_chunks
+    ramp <- ramp_chunk_demand(month, sector_ramps, ramp_delay_months)
+    active_ramp_sector_val <- ramp$sector
+    ramp_progress_val      <- ramp$progress
+    monthly_demand_chunks  <- ramp$kg + monthly_heat_chunks
 
     # ---- 3. Production targets ---------------------------------------------
 
@@ -2164,6 +2192,59 @@ plot_results <- function(result, out_dir = ".",
   )
   
   invisible(Filter(Negate(is.null), paths))
+}
+
+# =============================================================================
+# 10b. PLOT SCENARIO DEMAND
+# =============================================================================
+# Line chart of final demand for several scenarios (from
+# scenario_demand_over_time()), one directly labelled line each: chunk demand
+# (form = "chunks") or all wood, chunks + strips (form = "total"). Saves
+# scenario_demand_<form>.png/.pdf. The month axis stops six months after the
+# last scenario finishes ramping.
+
+plot_scenario_demand <- function(demand_df, form = c("chunks", "total"), out_dir = ".") {
+  form  <- match.arg(form)
+  x_max <- ceiling(max(demand_df$ramp_end)) + 6
+  df    <- demand_df %>%
+    filter(month <= x_max) %>%
+    mutate(kg = if (form == "chunks") kg_chunks else kg_total)
+  # Blue, orange, green, reddish purple, goldenrod: no two neighbours share a hue
+  pal   <- OKABE_ITO[c(1, 2, 3, 6, 4, 5, 7)]
+  cols  <- setNames(pal[seq_along(levels(df$scenario))], levels(df$scenario))
+
+  # Labels sit in one column in the right margin, each level with its line's
+  # end. Where two lines end closer than a text row, the upper label moves up
+  # just far enough to clear the one below, with a leader back to its line.
+  gap  <- 0.045 * max(df$kg)
+  ends <- df %>% filter(month == x_max) %>% arrange(kg) %>%
+    mutate(label_y = accumulate(kg, function(prev, y) max(y, prev + gap)),
+           moved   = label_y - kg > 1e-9 * gap)
+
+  p <- ggplot(df, aes(x = month, y = kg, colour = scenario)) +
+    geom_line(linewidth = 0.9) +
+    geom_segment(data = filter(ends, moved),
+                 mapping = aes(x = x_max + 0.2, xend = x_max + 0.7, y = kg, yend = label_y),
+                 linewidth = 0.3) +
+    geom_text(data = ends, mapping = aes(x = x_max + 0.8, y = label_y, label = scenario),
+              hjust = 0, size = 3.2, fontface = "bold") +
+    scale_colour_manual(values = cols) +
+    scale_x_continuous(breaks = seq(0, x_max, by = 6), expand = c(0, 0)) +
+    scale_y_continuous(labels = scales::label_number(scale = 1e-9, big.mark = ","),
+                       limits = c(0, NA), expand = expansion(mult = c(0, 0.05))) +
+    coord_cartesian(clip = "off") +
+    labs(x = "Month",
+         y = if (form == "chunks") "Chunk Demand (Mt/Month)"
+             else "Wood Demand, Chunks + Strips (Mt/Month)") +
+    theme_chart() +
+    theme(plot.margin = margin(10, 190, 10, 10))
+
+  fnames <- file.path(out_dir, paste0("scenario_demand_", form, c(".png", ".pdf")))
+  for (f in fnames) {
+    ggsave(f, p, width = 10, height = 6, dpi = 150)
+    message("Saved: ", f)
+  }
+  invisible(fnames)
 }
 
 # =============================================================================

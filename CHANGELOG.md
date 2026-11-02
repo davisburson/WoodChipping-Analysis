@@ -8,6 +8,45 @@ Reference run below = 5-sector scenario (`food_transport`, `farm_gate`,
 `electricity_5`, `water`, `heat`); "CPLF" = `chain_preserving_labour_first`,
 "LHF" = `labour_hours_first`.
 
+## 2026-11-02
+
+No existing output changes: rerunning all 13 previously runnable Scenarios rows gives identical monthly results before and after.
+
+### Fixed
+- **`simulate()` hung on food + transport + heat** (`age_tool()` in `make_fleet_engine()`).
+  - **Cause:** each combo pick can leave a round-off residual of about 1e-16 of the month's remaining target. That's because the engine's dry run delivers a hair under the hours requested, so the tightest step scales the combo by 1 + ε.
+  - **What went wrong:** usually the next pick clears the residual. In month 22 of this scenario, 22 picks in a row each shrank it by ~16 orders of magnitude, from 5e10 kg down to 2e-316 kg.
+  - **Where it stuck:** the last request, 1e-319 h for 70M battery saws, underflowed to 0 h per saw. `age_tool()` then stepped by 0 forever.
+  - **Fix:** `age_tool()` now treats a request that underflows to 0 per unit as met. Any run that reached that state hung before, so the fix can't change a run that used to finish.
+  - **Test:** `tests/test_fleet_engine.R` test 12.
+- **Heating alone could not be run.** `compute_sector_ramps()` failed on an empty sector table when `heat` was the only sector. It now returns a zero-row ramp.
+
+### Changed
+- **The demand ramp is factored out of `simulate()`.**
+  - `ramp_chunk_demand()` gives one month's ramped chunk demand.
+  - `heat_demand()` gives the heat row's flat strips and chunks.
+  - `simulate()` calls both, with the same arithmetic as before.
+
+### Added
+- **Effective kerf for the sawdust formula** (`effective_kerf_cards.md`, `effective_kerf_model.R`).
+  - **Smallest:** 0.62 mm (range 0.57-0.83), 3.7% sawdust by chunk volume. P1 with a battery or corded chainsaw ringing 30 cm rounds, any splitter, and the industrial bandsaw crosscutting.
+  - **Largest:** 5.13 mm (range 3.80-5.66), 30.8% sawdust, or 33.6% counting where cuts cross. P3 with a petrol chainsaw slabbing and the industrial tablesaw finishing.
+  - **Round length:** 30 cm is the model's own. Ringing kg/hr is exactly 6x discing kg/hr for every saw, with discs one chunk thick.
+  - **Kerfs:** sourced S71-S78 (see `workbook_changes_kerf.md`). A separate critic reproduced every quote and number.
+  - The script needs one CSV, `Chipping_V6R - R_Input_Kerf.csv`; `kerf_input_template.csv` stands in until the workbook has the tab.
+- **`scenario_demand_over_time()`.** Final demand per month for any number of sector sets, without the production loop. It is identical to `simulate()`'s `kg_target_chunks + kg_target_strips` in all 14 Scenarios rows.
+- **`plot_scenario_demand()`.** Saves `scenario_demand_chunks.png/.pdf` and `scenario_demand_total.png/.pdf`: one directly labelled line per scenario. `gasification_master.R` Part 1b draws them for the ladder:
+  - **S01** food production and transport
+  - **S02** S01 + heating
+  - **S03** S02 + water
+  - **S04** S03 + 5% electricity (the reference)
+  - **S05** S03 + 10% electricity
+- **First shortfall per Scenarios row** (CPLF, fleet attrition, 120-month horizon):
+  - **Never within 120 months:** food transport, farm gate, heating, food (S01) and food + heating (S02).
+  - **After demand peaks:** water 55; food + water 46; food + water + heating (S03) 43; 5% electricity 33; food + heating + 5% elec 32.
+  - **Before demand peaks:** 10% electricity 28; S04 29 (at 95% of peak); S05 29 (68%); food + heating + 10% elec 29.
+  - **Tool fuel:** cumulated over the months demand is met, it is 0.7% of wood delivered (heating alone) to 8.1% (food transport alone); 2.58% in the reference.
+
 ## 2026-10-29
 
 Inputs were rebuilt from the 2026-10-29 workbook copy (`Chipping_V6R (4).xlsx`), and tool self-consumption was added to the R model. Together they move the reference first shortfall from month 62 to **29** (CPLF) and from 57 to **28** (LHF). Almost all of that is the corrected electricity and water demand: on the 2026-10-27 inputs, that fix alone moves CPLF from 62 to 29.
