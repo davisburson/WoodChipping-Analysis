@@ -104,24 +104,51 @@ write.csv(report, "tool_hours_monthly.csv", row.names = FALSE)
 ## Inspection Helper
 result_trim<- filter(result, production_sufficient == TRUE)
 
-## Wood chunks and sawdust volume
+## Wood chunks and sawdust
+# Chunks over the months demand is met, and the sawdust they imply at the
+# smallest and largest effective kerf in the methods and at this run's own
+# combo mix (effective_kerf_model.R, effective_kerf_cards.md). Sawdust comes
+# from every chunk cut, so it is charged on gross chunks: net production plus
+# the chunks the chunk tools burn as their own fuel. The chipper (P5) makes
+# no sawn faces and is left out.
+source("effective_kerf_model.R")
+kerf_csv    <- if (file.exists(KERF_INPUT_CSV)) KERF_INPUT_CSV else "kerf_input_template.csv"
+kerf_combos <- compute_effective_kerf(load_kerf_inputs(kerf_csv))
+
 V_chunk <- 0.05^3 #m^3 /chunk
-Density <- 480 #kg/m^3
+Density <- 518    #kg/m^3 at 20% moisture, workbook Parameters C14
 M_chunk <- Density*V_chunk #kg/chunk
 
-cum_Production <- sum(result_trim$kg_produced_chunks)
-cum_chunks <- cum_Production/M_chunk
-w_kerf <- seq(from=0.001, to=.015, by = 0.001)
-V_sawdust <- cum_chunks*6*0.05^2*w_kerf/2
-M_sawdust <- V_sawdust * Density
+cum_Production   <- sum(result_trim$kg_produced_chunks)                     # net
+cum_Gross        <- cum_Production + sum(result_trim$kg_tool_fuel_chunks)
+cum_chunks       <- cum_Production/M_chunk
+cum_chunks_gross <- cum_Gross/M_chunk
 
-sawdustFrame<- data.frame(kerfWidth<- w_kerf,
-                          sawdustMass<- M_sawdust)
+sawn <- build_combos(dat$pathways) %>%
+  filter(output_form == "chunks") %>%
+  transmute(pathway_id, tool_ids,
+            gross_kg = colSums(result_trim[paste0("kg_", global_combo_id)]) / net_factor) %>%
+  inner_join(kerf_combos, by = c("pathway_id", "tool_ids"), relationship = "one-to-one")
+sawn_kg <- sum(sawn$gross_kg)
+i_min   <- which.min(kerf_combos$w_eff_mm)
+i_max   <- which.max(kerf_combos$w_eff_mm)
 
-sawdust_ratio <- M_sawdust / cum_Production
+sawdust_summary <- tibble(
+  case           = c("smallest kerf", "run mix", "largest kerf"),
+  tools          = c(kerf_combos$tool_ids[i_min], "gross-kg weighted", kerf_combos$tool_ids[i_max]),
+  w_eff_mm       = c(kerf_combos$w_eff_mm[i_min], weighted.mean(sawn$w_eff_mm, sawn$gross_kg),
+                     kerf_combos$w_eff_mm[i_max]),
+  dust_pct       = c(kerf_combos$dust_pct[i_min], weighted.mean(sawn$dust_pct, sawn$gross_kg),
+                     kerf_combos$dust_pct[i_max]),
+  dust_exact_pct = c(kerf_combos$dust_exact_pct[i_min], weighted.mean(sawn$dust_exact_pct, sawn$gross_kg),
+                     kerf_combos$dust_exact_pct[i_max])) %>%
+  mutate(sawn_chunks_Mt    = sawn_kg / 1e9,
+         sawdust_Mt        = sawn_kg * dust_pct / 100 / 1e9,
+         sawdust_exact_Mt  = sawn_kg * dust_exact_pct / 100 / 1e9,
+         sawdust_solid_km3 = sawdust_Mt * 1e9 / Density / 1e9)
 
-per_chunk_sawdust <- 6*0.05^2*w_kerf/2
-
-sawdust_V_ratio <- per_chunk_sawdust / V_chunk
-
-ggplot(data = sawdustFrame, aes(x = kerfWidth, y=sawdustMass))+geom_line()
+cat(sprintf("Months 1-%d: net chunks %.1f Mt (%.3g chunks); gross %.1f Mt (%.3g chunks), of which sawn %.1f Mt\n",
+            max(result_trim$month), cum_Production / 1e9, cum_chunks, cum_Gross / 1e9,
+            cum_chunks_gross, sawn_kg / 1e9))
+print(as.data.frame(sawdust_summary %>% mutate(across(where(is.double), ~ round(.x, 3)))), row.names = FALSE)
+write.csv(sawdust_summary, "sawdust_summary.csv", row.names = FALSE)

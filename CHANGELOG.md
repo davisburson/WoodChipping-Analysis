@@ -34,6 +34,17 @@ No existing output changes: rerunning all 13 previously runnable Scenarios rows 
   - **Round length:** 30 cm is the model's own. Ringing kg/hr is exactly 6x discing kg/hr for every saw, with discs one chunk thick.
   - **Kerfs:** sourced S71-S78 (see `workbook_changes_kerf.md`). A separate critic reproduced every quote and number.
   - The script needs one CSV, `Chipping_V6R - R_Input_Kerf.csv`; `kerf_input_template.csv` stands in until the workbook has the tab.
+- **Master sawdust block rewritten** (`gasification_master.R`, writes `sawdust_summary.csv`).
+  - **Density** is now 518 kg/m³ (20% moisture, Parameters C14), not 480.
+  - **Sawdust is charged on gross chunks:** net, plus the 189 Mt the chunk tools burn, with the chipper's 38 Mt left out. The old block used net chunks.
+  - **Kerf:** the 1-15 mm sweep is replaced by the effective-kerf model's smallest, largest and gross-kg-weighted run-mix values.
+  - **Reference run, months 1-28:** net chunks 7,142 Mt (1.10 x 10^14 chunks). Sawdust, on the 7,293 Mt of chunks sawn:
+
+    | Effective kerf | Sawdust | Share of chunk volume |
+    |---|---|---|
+    | 0.62 mm (smallest) | 273 Mt | 3.7% |
+    | 2.68 mm (run mix) | 1,175 Mt | 16.1% |
+    | 5.13 mm (largest) | 2,246 Mt | 30.8%, or 2,450 Mt with corner terms |
 - **`scenario_demand_over_time()`.** Final demand per month for any number of sector sets, without the production loop. It is identical to `simulate()`'s `kg_target_chunks + kg_target_strips` in all 14 Scenarios rows.
 - **`plot_scenario_demand()`.** Saves `scenario_demand_chunks.png/.pdf` and `scenario_demand_total.png/.pdf`: one directly labelled line per scenario. `gasification_master.R` Part 1b draws them for the ladder:
   - **S01** food production and transport
