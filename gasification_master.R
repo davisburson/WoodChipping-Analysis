@@ -22,7 +22,8 @@ source("wood_gasification_model_0721.R")
 
    plot_results(result)
 
-###--- Part 1b: Final demand over time for the scenario ladder (no simulation)
+###--- Part 1b: Final demand over time for the scenario ladder, dashed once
+###    the tool stock can no longer meet it
 
    food_sectors <- c(trucks = "food_transport", farm_gate = "farm_gate")
    demand_ladder <- list(
@@ -34,8 +35,13 @@ source("wood_gasification_model_0721.R")
      "S05 S03 + 10% electricity"       = c(food_sectors, electricity = "electricity_10",
                                            water = "water", heat = "heat"))
    ladder_demand <- scenario_demand_over_time(demand_ladder, dat)
-   plot_scenario_demand(ladder_demand, "chunks")
-   plot_scenario_demand(ladder_demand, "total")
+   ladder_shortfall <- vapply(demand_ladder, function(s) {
+     r <- simulate(s, scenario_strategy, dat)
+     if (any(!r$production_sufficient)) min(r$month[!r$production_sufficient]) else NA_real_
+   }, numeric(1))
+   print(ladder_shortfall)
+   plot_scenario_demand(ladder_demand, "chunks", first_shortfall = ladder_shortfall)
+   plot_scenario_demand(ladder_demand, "total",  first_shortfall = ladder_shortfall)
 
 ###--- Part 2: Determine Labour costs
    

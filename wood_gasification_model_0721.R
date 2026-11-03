@@ -2202,13 +2202,23 @@ plot_results <- function(result, out_dir = ".",
 # (form = "chunks") or all wood, chunks + strips (form = "total"). Saves
 # scenario_demand_<form>.png/.pdf. The month axis stops six months after the
 # last scenario finishes ramping.
+#
+# first_shortfall (optional): named by scenario, the first month simulate()
+# could not meet that scenario's demand (NA = never). Each line is solid while
+# demand is met and dashed from the last month met onwards.
 
-plot_scenario_demand <- function(demand_df, form = c("chunks", "total"), out_dir = ".") {
+plot_scenario_demand <- function(demand_df, form = c("chunks", "total"), out_dir = ".",
+                                 first_shortfall = NULL) {
   form  <- match.arg(form)
   x_max <- ceiling(max(demand_df$ramp_end)) + 6
+  scen  <- levels(demand_df$scenario)
+  if (is.null(first_shortfall)) first_shortfall <- setNames(rep(NA_real_, length(scen)), scen)
+  if (!all(scen %in% names(first_shortfall)))
+    stop("first_shortfall has no entry for: ", paste(setdiff(scen, names(first_shortfall)), collapse = ", "))
   df    <- demand_df %>%
     filter(month <= x_max) %>%
-    mutate(kg = if (form == "chunks") kg_chunks else kg_total)
+    mutate(kg = if (form == "chunks") kg_chunks else kg_total,
+           ff = unname(first_shortfall[as.character(scenario)]))
   # Blue, orange, green, reddish purple, goldenrod: no two neighbours share a hue
   pal   <- OKABE_ITO[c(1, 2, 3, 6, 4, 5, 7)]
   cols  <- setNames(pal[seq_along(levels(df$scenario))], levels(df$scenario))
@@ -2221,8 +2231,10 @@ plot_scenario_demand <- function(demand_df, form = c("chunks", "total"), out_dir
     mutate(label_y = accumulate(kg, function(prev, y) max(y, prev + gap)),
            moved   = label_y - kg > 1e-9 * gap)
 
+  # The dashed part starts at the last month met, so each line stays joined
   p <- ggplot(df, aes(x = month, y = kg, colour = scenario)) +
-    geom_line(linewidth = 0.9) +
+    geom_line(data = filter(df, is.na(ff) | month < ff), linewidth = 0.9) +
+    geom_line(data = filter(df, !is.na(ff), month >= ff - 1), linewidth = 0.9, linetype = "22") +
     geom_segment(data = filter(ends, moved),
                  mapping = aes(x = x_max + 0.2, xend = x_max + 0.7, y = kg, yend = label_y),
                  linewidth = 0.3) +

@@ -34,6 +34,7 @@ No existing output changes: rerunning all 13 previously runnable Scenarios rows 
   - **Round length:** 30 cm is the model's own. Ringing kg/hr is exactly 6x discing kg/hr for every saw, with discs one chunk thick.
   - **Kerfs:** sourced S71-S78 (see `workbook_changes_kerf.md`). A separate critic reproduced every quote and number.
   - The script needs one CSV, `Chipping_V6R - R_Input_Kerf.csv`; `kerf_input_template.csv` stands in until the workbook has the tab.
+- **Scenario-demand charts mark the shortfall** (`plot_scenario_demand(first_shortfall = )`). Each line is solid while the tool stock meets that scenario's demand and dashed from its last month met. Master Part 1b runs `simulate()` for each ladder scenario (CPLF) to get the months: S01 and S02 never, S03 43, S04 and S05 29.
 - **Master sawdust block rewritten** (`gasification_master.R`, writes `sawdust_summary.csv`).
   - **Density** is now 518 kg/m³ (20% moisture, Parameters C14), not 480.
   - **Sawdust is charged on gross chunks:** net, plus the 189 Mt the chunk tools burn, with the chipper's 38 Mt left out. The old block used net chunks.
