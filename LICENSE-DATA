@@ -1,0 +1,22 @@
+Creative Commons Attribution 4.0 International (CC BY 4.0)
+
+Copyright (c) 2026 Timothy D. Burson, Nathan Strong, Juan B. García Martínez,
+Balázs Stumpf-Biró and David Denkenberger
+
+This licence covers everything in this package that is not code: the workbook
+(workbook/), the input files (*.csv), the results (outputs/) and README.md.
+The R scripts are covered by the MIT License in the file LICENSE.
+
+You are free to share and adapt this material for any purpose, including
+commercially, provided you give appropriate credit, link to the licence and
+say if you made changes. To give credit, please cite the paper named in
+README.md.
+
+Summary:    https://creativecommons.org/licenses/by/4.0/
+Full terms: https://creativecommons.org/licenses/by/4.0/legalcode
+
+The full terms, not this summary, are the licence. The material is provided as
+is, without warranties of any kind.
+
+The workbook quotes individual figures from published sources, which are listed
+in its Sources tab. This licence does not extend to those publications.

@@ -1,0 +1,4 @@
+"run","first_fail_month","censored","last_alive_P1","last_alive_P1b","last_alive_P2","last_alive_P3","last_alive_P4","last_alive_P5","hr_per_t_chunks","peak_fte_chunks","hr_per_t_strips","peak_fte_strips"
+"attrition",30,FALSE,23,29,29,23,23,4,13.9734357178164,41680239.2587326,2.99138090587443,1833912.74724907
+"constant_fleet",30,FALSE,23,29,29,23,23,4,13.9734357175462,41680239.2587326,2.99138090615769,1833912.74724907
+"no_stripping",29,FALSE,12,28,28,24,12,4,14.1622054392698,58528636.1559457,2.95492832856314,1874776.39550043

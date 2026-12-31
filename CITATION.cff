@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+message: "If you use this package, please cite it and the paper named in README.md."
+type: software
+title: "Wood processing for gasification after a global catastrophe: model and data"
+version: 1.0.0
+doi: 10.5281/zenodo.25544267
+license:
+  - MIT
+  - CC-BY-4.0
+authors:
+  - family-names: Burson
+    given-names: "Timothy D."
+  - family-names: Strong
+    given-names: Nathan
+  - family-names: "García Martínez"
+    given-names: "Juan B."
+  - family-names: "Stumpf-Biró"
+    given-names: Balázs
+  - family-names: Denkenberger
+    given-names: David
+keywords:
+  - wood gasification
+  - global catastrophic risk
+  - food resilience
+  - energy resilience

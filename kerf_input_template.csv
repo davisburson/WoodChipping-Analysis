@@ -1,0 +1,34 @@
+record,name,pathway_id,step,process,tool_id,gross_kg_hr,value,low,high,unit,source_id,range_source_id,note
+param,chunk_size,,,,,,5,,,cm,P42,,chunk edge length
+param,round_length,,,,,,,,16,in,,S78,value blank: derived from ringing / discing kg/hr; high = standard firewood round
+step,,P1,1,ringing,chainsaw_petrol,2048.434541,9,5,,mm,S72,S71,freehand ripping kerf; low = narrowest chainsaw kerf
+step,,P1,1,ringing,chainsaw_battery,2160.167334,5,,,mm,S71,,narrowest chainsaw kerf
+step,,P1,1,ringing,chainsaw_corded,1800.139445,5,,,mm,S71,,narrowest chainsaw kerf
+step,,P1,2,splitting,axe_splitting,169.9716987,0,,,mm,,,riven: no kerf
+step,,P1,2,splitting,axe_felling,270.8400507,0,,,mm,,,riven: no kerf
+step,,P1,2,splitting,axe_and_hatchet,264.5414448,0,,,mm,,,riven: no kerf
+step,,P1,2,splitting,woodsplitter,696.3648053,0,,,mm,,,riven: no kerf
+step,,P1,3,crosscutting,bandsaw_industrial,113.4413226,0.049,,0.07874,in,S73,S71,"3/4 in blade; high = 2 mm narrow band, in inches"
+step,,P1,3,crosscutting,dropsaw,62.26333304,0.098,,,in,S76,,10 in miter/table blade
+step,,P1,3,crosscutting,tablesaw_industrial,55.60193922,0.126,,0.157,in,S75,S75,10 in full-kerf blade; high = 14-16 in blade
+step,,P2,1,discing,chainsaw_petrol,341.4057569,9,5,,mm,S72,S71,freehand ripping kerf; low = narrowest chainsaw kerf
+step,,P2,1,discing,chainsaw_battery,360.0278889,5,,,mm,S71,,narrowest chainsaw kerf
+step,,P2,1,discing,chainsaw_corded,300.0232409,5,,,mm,S71,,narrowest chainsaw kerf
+step,,P2,2,chopping,hatchet,92.38489177,0,,,mm,,,chopped along the grain: no kerf
+step,,P3,1,slabbing,chainsaw_petrol,444.0112405,9,5,,mm,S72,S71,freehand ripping kerf; low = narrowest chainsaw kerf
+step,,P3,1,slabbing,chainsaw_battery,166.5,5,,,mm,S71,,narrowest chainsaw kerf
+step,,P3,1,slabbing,chainsaw_corded,194.2500001,5,,,mm,S71,,narrowest chainsaw kerf
+step,,P3,2,finishing,bandsaw_residential,18.51084119,0.042,,,in,S74,,1/4 in blade
+step,,P3,2,finishing,bandsaw_industrial,47.32798203,0.049,,0.07874,in,S73,S71,"3/4 in blade; high = 2 mm narrow band, in inches"
+step,,P3,2,finishing,tablesaw_residential,35.03257664,0.098,,,in,S76,,10 in miter/table blade
+step,,P3,2,finishing,tablesaw_industrial,55.56055261,0.126,,0.157,in,S75,S75,10 in full-kerf blade; high = 14-16 in blade
+step,,P3,2,finishing,skillsaw,105.8651836,0.059,,,in,S77,,7-1/4 in framing blade
+step,,P3,2,finishing,dropsaw,26.08775994,0.098,,,in,S76,,10 in miter/table blade
+step,,P4,1,slabbing,chainsaw_petrol,444.0112405,9,5,,mm,S72,S71,freehand ripping kerf; low = narrowest chainsaw kerf
+step,,P4,1,slabbing,chainsaw_battery,166.5,5,,,mm,S71,,narrowest chainsaw kerf
+step,,P4,1,slabbing,chainsaw_corded,194.2500001,5,,,mm,S71,,narrowest chainsaw kerf
+step,,P4,2,ripping,axe_and_hatchet,302.4699711,0,,,mm,,,riven: no kerf
+step,,P4,3,crosscutting,bandsaw_industrial,113.4413226,0.049,,0.07874,in,S73,S71,"3/4 in blade; high = 2 mm narrow band, in inches"
+step,,P4,3,crosscutting,dropsaw,62.26333304,0.098,,,in,S76,,10 in miter/table blade
+step,,P4,3,crosscutting,tablesaw_industrial,55.60193922,0.126,,0.157,in,S75,S75,10 in full-kerf blade; high = 14-16 in blade
+step,,P5,1,chipping,woodchipper,10751.27921,,,,,,,chipping: outside the formula

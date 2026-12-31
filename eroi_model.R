@@ -34,18 +34,21 @@
 #
 #   Read the best-EROI combos with that in mind: because manual steps are
 #   free by construction, an axe combo will generally out-rank the equivalent
-#   woodsplitter combo even though the woodsplitter is ~39x faster. This is
-#   why n_manual_steps is reported alongside every EROI figure.
+#   woodsplitter combo even though the woodsplitter is about 2.5 to 4 times
+#   faster. This is why n_manual_steps is reported alongside every EROI figure.
 #
 # EROI IS KEYED ON (pathway, step, tool), NOT ON THE TOOL ALONE
-#   The same tool at the same throughput can carry a different eroi in
-#   different pathways (chainsaw_petrol bucks at 1898.16 kg/hr in both P1a and
-#   P1b, but at eroi 1281.24 vs 832.97). Do not build a per-tool EROI lookup
-#   from this data; always go through the pathway/step row.
+#   The same tool carries a different eroi in each process it is used for
+#   (chainsaw_petrol: 821 bucking logs, 137 bucking discs, 178 slabbing). Do
+#   not build a per-tool EROI lookup from this data; always go through the
+#   pathway/step row.
 #
 # STRUCTURE
-#   1. compute_combo_eroi()      -- per-combo EROI, one row per combo
-#   2. summarise_pathway_eroi()  -- best/worst range per pathway
+#   1. compute_combo_eroi()           -- per-combo EROI, one row per combo
+#   2. summarise_pathway_eroi()       -- best/worst range per pathway
+#   3. compute_tool_fuel_over_time()  -- wood the tools burn, per month and
+#                                        pathway, in a simulate() run
+#   4. plot_tool_fuel()               -- chart for point 3
 #
 # USAGE
 #   source("wood_gasification_model_0721.R")
@@ -58,6 +61,11 @@
 #   print(pathway_eroi)
 #   write.csv(combo_eroi,   "combo_eroi.csv",   row.names = FALSE)
 #   write.csv(pathway_eroi, "pathway_eroi.csv", row.names = FALSE)
+#
+#   # Points 3 & 4 -- requires a simulate() result
+#   fuel_df <- compute_tool_fuel_over_time(result, dat)
+#   plot_tool_fuel(fuel_df)
+#   write.csv(fuel_df, "tool_fuel_monthly.csv", row.names = FALSE)
 # =============================================================================
 
 library(tidyverse)
@@ -142,8 +150,8 @@ compute_combo_eroi <- function(data) {
 #
 # TIE-BREAKING
 #   Because manual steps contribute zero energy, combos differing only in
-#   which axe/hatchet variant they use are exactly equal on EROI -- all three
-#   P1a splitting options tie, for instance. Naming one of them as "the" best
+#   which axe/hatchet variant they use are exactly equal on EROI -- P1's three
+#   manual splitting options tie, for instance. Naming one of them as "the" best
 #   combo would otherwise depend on nothing but row order, so ties are broken
 #   by highest bottleneck_kg_hr: among energy-equivalent chains, the faster
 #   one is reported. n_tied_best / n_tied_worst say when this happened.
@@ -179,4 +187,146 @@ summarise_pathway_eroi <- function(combo_eroi_df) {
       .groups = "drop"
     ) %>%
     arrange(output_form, desc(best_eroi))
+}
+
+# =============================================================================
+# 3. TOOL FUEL OVER TIME
+# =============================================================================
+# The wood the tools themselves burn, month by month, in a simulate() run:
+# the extra demand self-consumption adds on top of final demand. Every powered
+# tool runs on gasified chunks (see build_combos()), so a combo burns
+# fuel_per_kg / net_factor kg of chunks per kg it delivers -- net chunks for a
+# chunk combo, strips for a strip combo (whose net_factor is 1). The fuel is
+# attributed to the pathway whose tools burned it.
+#
+# Returns one row per month per pathway:
+#   month, pathway_id, output_form
+#   kg_produced   -- the pathway's output that month (net, for chunk pathways)
+#   kg_tool_fuel  -- chunk fuel its tools burned
+#   kg_delivered  -- wood delivered to final demand that month across all
+#                    pathways (chunks net of the strip tools' fuel, plus
+#                    strips); repeated on every row of the month, for shares
+
+compute_tool_fuel_over_time <- function(sim_result, data) {
+  combos <- build_combos(data$pathways) %>%
+    select(global_combo_id, pathway_id, output_form, fuel_per_kg, net_factor)
+
+  delivered <- sim_result %>%
+    transmute(month,
+              kg_delivered = kg_produced_chunks - kg_tool_fuel_strips + kg_produced_strips)
+
+  out <- sim_result %>%
+    select(month, all_of(paste0("kg_", combos$global_combo_id))) %>%
+    pivot_longer(-month, names_to = "global_combo_id", values_to = "kg",
+                 names_prefix = "kg_") %>%
+    left_join(combos, by = "global_combo_id") %>%
+    group_by(month, pathway_id, output_form) %>%
+    summarise(kg_produced  = sum(kg),
+              kg_tool_fuel = sum(kg * fuel_per_kg / net_factor),
+              .groups = "drop") %>%
+    left_join(delivered, by = "month") %>%
+    arrange(month, pathway_id)
+
+  attr(out, "run_label")   <- sim_result$run_label[1]
+  attr(out, "strategy")    <- sim_result$strategy[1]
+  attr(out, "x_end_month") <- analysis_end_month(sim_result)
+  out
+}
+
+# =============================================================================
+# 4. PLOT TOOL FUEL
+# =============================================================================
+# Saves tool_fuel.png / .pdf, two panels sharing the month axis:
+#   top     chunk fuel the tools burned (Mt/month), stacked by pathway in the
+#           order the strategy first used them, each band labelled at its
+#           thickest month (inside the band where it is thick enough, beside
+#           it otherwise)
+#   bottom  all tool fuel as a share of the wood delivered to final demand,
+#           with its peak labelled
+# Pathway colours follow combo_survival.png (OKABE_ITO in pathway_id order);
+# no legend.
+
+plot_tool_fuel <- function(fuel_df, out_dir = ".") {
+
+  subtitle <- scenario_subtitle(attr(fuel_df, "run_label"), attr(fuel_df, "strategy"))
+  # Stop one month after the last fuel is burned (the fleets are gone by
+  # then), rather than run on to the end of the demand ramp
+  x_max    <- min(attr(fuel_df, "x_end_month") %||% max(fuel_df$month),
+                  max(fuel_df$month[fuel_df$kg_tool_fuel > 0]) + 1)
+  panels   <- c("Tool Fuel Burned (Mt/Month)", "Tool Fuel (% of Wood Delivered)")
+
+  pathways <- sort(unique(fuel_df$pathway_id))
+  colours  <- setNames(rep(OKABE_ITO, length.out = length(pathways)), pathways)
+  # Dark text on light fills, white on dark ones
+  ink      <- setNames(if_else(colSums(col2rgb(colours) * c(0.299, 0.587, 0.114)) < 140,
+                               "white", "grey15"), pathways)
+
+  used <- fuel_df %>%
+    filter(month <= x_max) %>%
+    group_by(pathway_id) %>%
+    filter(any(kg_tool_fuel > 0)) %>%
+    mutate(first_used = min(month[kg_tool_fuel > 0])) %>%
+    ungroup()
+  stack_order <- used %>% distinct(pathway_id, first_used) %>%
+    arrange(first_used, pathway_id) %>% pull(pathway_id)
+
+  stacked <- used %>%
+    mutate(pathway_id = factor(pathway_id, levels = stack_order)) %>%
+    arrange(month, pathway_id) %>%
+    group_by(month) %>%
+    mutate(ymax = cumsum(kg_tool_fuel) / 1e9, ymin = ymax - kg_tool_fuel / 1e9) %>%
+    ungroup() %>%
+    mutate(panel = factor(panels[1], levels = panels))
+
+  # Label month: the middle of the run of months where the band is thickest
+  y_span <- max(stacked$ymax)
+  band_labels <- stacked %>%
+    mutate(thick = ymax - ymin) %>%
+    group_by(pathway_id) %>%
+    filter(thick >= 0.98 * max(thick)) %>%
+    slice(ceiling(n() / 2)) %>%
+    ungroup() %>%
+    mutate(y      = (ymin + ymax) / 2,
+           label  = if_else(output_form == "strips", paste0(pathway_id, " (strips)"),
+                            as.character(pathway_id)),
+           inside = thick >= 0.08 * y_span)
+
+  share <- fuel_df %>%
+    filter(month <= x_max) %>%
+    group_by(month) %>%
+    summarise(pct = 100 * sum(kg_tool_fuel) / first(kg_delivered), .groups = "drop") %>%
+    filter(is.finite(pct)) %>%
+    mutate(panel = factor(panels[2], levels = panels))
+  peak <- share %>% slice_max(pct, n = 1, with_ties = FALSE) %>%
+    mutate(label = sprintf("Peak %.1f%%, month %d", pct, month))
+
+  p <- ggplot(mapping = aes(x = month)) +
+    geom_ribbon(data = stacked, aes(ymin = ymin, ymax = ymax, fill = pathway_id), alpha = 0.9) +
+    geom_text(data = filter(band_labels, inside),
+              aes(y = y, label = label, colour = I(ink[as.character(pathway_id)])),
+              size = 3.2, fontface = "bold") +
+    geom_text_repel(data = filter(band_labels, !inside),
+                    aes(y = y, label = label, colour = pathway_id),
+                    size = 3.2, fontface = "bold", nudge_y = 0.12 * y_span,
+                    direction = "y", segment.size = 0.3, seed = 1) +
+    geom_line(data = share, aes(y = pct), colour = "grey25", linewidth = 0.8) +
+    geom_point(data = peak, aes(y = pct), colour = "grey25", size = 2) +
+    geom_text(data = peak, aes(y = pct, label = label), colour = "grey25",
+              size = 3.2, hjust = -0.08, vjust = -0.3) +
+    facet_wrap(~ panel, ncol = 1, scales = "free_y") +
+    expand_limits(y = 0) +
+    scale_fill_manual(values = colours) +
+    scale_colour_manual(values = colours) +
+    scale_x_continuous(breaks = seq(0, x_max, by = 6),
+                       expand = expansion(mult = c(0, 0.04))) +
+    scale_y_continuous(expand = expansion(mult = c(0, 0.15))) +
+    labs(subtitle = subtitle, x = "Month", y = NULL) +
+    theme_chart()
+
+  for (ext in c("png", "pdf")) {
+    fname <- file.path(out_dir, paste0("tool_fuel.", ext))
+    ggsave(fname, p, width = 10, height = 7, dpi = FIG_DPI)
+    message("Saved: ", fname)
+  }
+  invisible(fname)
 }

@@ -1,0 +1,28 @@
+tool_id,tool_name,energy_type,installed_base_med,labour_multiplier,component,total_stock_units,component_life_hrs,total_component_hours,units_per_tool,spare_units,non_binding,wear_applies
+chainsaw_petrol,Petrol Chainsaw,Petrol,150112315.8,1,chain,310497227.5,58.16,18058518752,1,188472885.91,0,1
+chainsaw_petrol,Petrol Chainsaw,Petrol,150112315.8,1,two_stroke_oil,196190476.2,64.89395332,12731575602,1,196190476.2,0,0
+chainsaw_petrol,Petrol Chainsaw,Petrol,150112315.8,1,mech_petrol_chainsaw,100074877.2,626,62646873127,1,25018719.3,0,1
+chainsaw_battery,Battery Chainsaw,Electricity,70452275.53,1,chain,310497227.5,58.16,18058518752,1,188472885.91,0,1
+chainsaw_battery,Battery Chainsaw,Electricity,70452275.53,1,mech_electric_chainsaw,62624244.92,484,30310134541,1,15656061.23,0,1
+chainsaw_battery,Battery Chainsaw,Electricity,70452275.53,1,battery,119371807.6,186.6666667,22282737413,2.5,31306463.16,0,1
+chainsaw_corded,Corded Chainsaw,Electricity,23484091.84,1,chain,310497227.5,58.16,18058518752,1,188472885.91,0,1
+chainsaw_corded,Corded Chainsaw,Electricity,23484091.84,1,mech_electric_chainsaw,62624244.92,484,30310134541,1,15656061.23,0,1
+axe_splitting,Splitting Axe,Manual,42315148,2,handle_manual,84630295.99,10000,846302959920,1,0,1,1
+axe_felling,Felling Axe,Manual,42315148,2,handle_manual,84630295.99,10000,846302959920,1,0,1,1
+axe_and_hatchet,Hatchet and Felling Axe,Manual,42315148,2,handle_manual,84630295.99,10000,846302959920,1,0,1,1
+hatchet,Hatchet,Manual,42315148,2,handle_manual,84630295.99,10000,846302959920,1,0,1,1
+bandsaw_industrial,Industrial Bandsaw,Electricity,189037.2546,1,blade_bandsaw,19553298.93,75,1466497420,1,17404578.128,0,1
+bandsaw_industrial,Industrial Bandsaw,Electricity,189037.2546,1,mech_bandsaw,2184532.815,960,2097151502,1,35812.01336,0,1
+bandsaw_residential,Residential Bandsaw,Electricity,4108404.349,1,blade_bandsaw,19553298.93,75,1466497420,1,17404578.128,0,1
+bandsaw_residential,Residential Bandsaw,Electricity,4108404.349,1,mech_bandsaw,2184532.815,960,2097151502,1,35812.01336,0,1
+skillsaw,Skillsaw,Electricity,150054313.4,1,blade_skillsaw,195240980.6,571.5,111580220406,1,120213823.82000001,0,1
+skillsaw,Skillsaw,Electricity,150054313.4,1,mech_skillsaw,76277609.33,484,36918362918,1,1250452.612,0,1
+dropsaw,Drop Saw,Electricity,47512562.55,1,blade_dropsaw,47946609.27,571.5,27401487196,1,24190327.990999997,0,1
+dropsaw,Drop Saw,Electricity,47512562.55,1,mech_dropsaw,24152219.29,484,11689674138,1,395938.0212,0,1
+tablesaw_industrial,Industrial Tablesaw,Electricity,4747049.579,1,blade_tablesaw,29460471.63,571.5,16836659535,1,16113458.936,0,1
+tablesaw_industrial,Industrial Tablesaw,Electricity,4747049.579,1,mech_tablesaw,13569462.9,484,6567620043,1,222450.2115,0,1
+tablesaw_residential,Residential Tablesaw,Electricity,21946975.79,1,blade_tablesaw,29460471.63,571.5,16836659535,1,16113458.936,0,1
+tablesaw_residential,Residential Tablesaw,Electricity,21946975.79,1,mech_tablesaw,13569462.9,484,6567620043,1,222450.2115,0,1
+woodchipper,Wood Chipper,Petrol,102963.1752,1,knives_woodchipper,137284.2336,51.7919095,7110212.602,2,34321.0584,0,1
+woodchipper,Wood Chipper,Petrol,102963.1752,1,mech_woodchipper,68642.11679,5245,360027902.6,1,17160.5292,0,1
+woodsplitter,Wood Splitter,Petrol,6162560.195,1,mech_woodsplitter,4108373.464,400,1643349385,1,1027093.366,0,1

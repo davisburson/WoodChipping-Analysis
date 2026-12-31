@@ -1,5 +1,5 @@
 # =============================================================================
-# Labour Hours Model — companion to wood_gasification_model.R
+# Labour Hours Model — companion to wood_gasification_model_0721.R
 # =============================================================================
 # Computes tool-assisted and manual operator hours per tonne of output for
 # every tool combination defined in the pathway data, and (given simulation
@@ -12,18 +12,19 @@
 #
 # DEFINITIONS
 #   Manual hours:        steps where human muscular effort is the sole cutting
-#                        force (axe and hatchet variants).
-#   Tool-assisted hours: all other steps; the operator guides powered equipment.
-#   Both are calculated as 1000 / gross_kg_hr per step, summed across steps
-#   in the combo. These are per-unit, single-operator figures independent of
-#   fleet size.
+#                        force (practically, this is just axes and hatchet variants).
+#   Tool-assisted hours: all non-manual steps
+#   Both are calculated as 1000 / kg_hr per step, summed across steps in the
+#   combo, using build_combos()' step_tputs -- net of the combo's own tool
+#   fuel for chunk combos, so chunk figures are per net tonne. These are
+#   per-unit, single-operator figures independent of fleet size.
 #
 # STRUCTURE
 #   1. Configuration
 #   2. compute_combo_hours()         -- per-combo manual/powered/total hr/t
 #   3. summarise_pathway_hours()     -- min/max range per pathway
 #   4. compute_effective_hours_over_time()  -- monthly op-hrs & realised hr/t from sim
-#   5. plot_hours_over_time()        -- chart for point 3
+#   5. plot_hours_over_time()        -- charts for item 4
 #
 # USAGE
 #   source("wood_gasification_model_0721.R")
@@ -39,7 +40,7 @@
 #
 #   # Point 3 — effective hr/t over time (requires a simulate() result)
 #   result <- simulate(
-#     sectors  = c(transport = "food_transport", farm_gate = "farm_gate", electricity = "electricity_5", water = "water", heat = "heat"),
+#     sectors  = c(trucks = "food_transport", farm_gate = "farm_gate", electricity = "electricity_5", water = "water", heat = "heat"),
 #     strategy = "labour_hours_first",
 #     data     = dat
 #   )
@@ -59,7 +60,7 @@ MANUAL_TOOL_IDS <- c(
   "axe_and_hatchet",
   "hatchet"
 )
-# NOTE: woodsplitter and woodchipper are powered despite their names.
+# NOTE: woodsplitter and woodchipper are powered
 # Only axe/hatchet variants are classified manual here.
 
 # FTE conversion: 40 hours/week, converted to an average hours-per-month
@@ -127,9 +128,9 @@ compute_combo_hours <- function(data) {
 #                                   combo whose %manual equals mean_pct_manual.
 #
 # Design note: min/max/mean of manual_hr_per_tonne and powered_hr_per_tonne
-# are deliberately NOT reported as separate columns here, since (as raised
-# in review) the combo achieving min_powered_hr need not be the same combo
-# achieving min_manual_hr, and presenting them side by side in a table
+# are deliberately NOT reported as separate columns here, since the combo
+# achieving min_powered_hr need not be the same combo achieving
+# min_manual_hr, and presenting them side by side in a table
 # invites a reader to add them as if they were co-achievable. Total hr/t
 # (unambiguous, one real combo) and %manual (an independent average
 # statistic) avoid that trap. Use compute_combo_hours() directly if the
@@ -155,33 +156,14 @@ summarise_pathway_hours <- function(combo_hrs) {
 }
 
 # =============================================================================
-# 4. EFFECTIVE HOURS PER TONNE OVER TIME
-# =============================================================================
-# Takes the result tibble from simulate() and the combo_hrs table from
-# compute_combo_hours(). For each month, identifies which combos were still
-# active (state == "contributing" or "idle" — i.e. not "dead"), and computes
-# the throughput-weighted mean of their total_hr_per_tonne values.
-#
-# Weighting by bottleneck_kg_hr (the combo's per-unit throughput) gives the
-# effective hr/t that would be observed if all surviving combos were used in
-# proportion to their capacity — i.e. faster combos contribute more output
-# and should carry more weight.
-#
-# As fast combos are retired by component depletion, the weighted average
-# shifts toward slower (higher hr/t) combos, producing an upward trend.
-#
-# Returns a tibble with one row per month per output_form, columns:
-#   month, output_form, n_active_combos,
-#   wtd_mean_total_hr, wtd_mean_powered_hr, wtd_mean_manual_hr
-
-# =============================================================================
 # 4. EFFECTIVE HOURS OVER TIME
 # =============================================================================
 # Takes the result tibble from simulate() and the pathway data to compute,
 # for each month:
 #
 #   - Total operator-hours (manual and powered separately): for each combo,
-#     each step's hours = kg_produced_by_combo / gross_kg_hr_of_that_step.
+#     each step's hours = kg_produced_by_combo / that step's kg/hr (net of
+#     the combo's tool fuel for chunk combos, see build_combos()).
 #     Every step processes the same mass, so this gives the true hours run
 #     at each stage. Summed across all steps and all combos.
 #
@@ -189,11 +171,9 @@ summarise_pathway_hours <- function(combo_hrs) {
 #     that month. This reflects how the efficiency of the surviving fleet
 #     changes as faster combos are retired by component depletion.
 #
-# Note: the simulation's combo selection is throughput-first (fleet-scale
-# kg/month), which is independent of hr/t. A combo with a large installed
-# base of slow tools may be selected ahead of a small fleet of fast tools,
-# so realised hr/t is a distinct metric from the static per-combo ranking
-# in compute_combo_hours().
+# Realised hr/t depends on which combos the run's strategy picked and in what
+# amounts, so it differs from the static per-combo figures in
+# compute_combo_hours().
 #
 # Returns a tibble with one row per month per output_form:
 #   month, output_form,
@@ -262,7 +242,7 @@ compute_effective_hours_over_time <- function(sim_result, data) {
 
   attr(results, "run_label")           <- sim_result$run_label[1]
   attr(results, "strategy")            <- sim_result$strategy[1]
-  attr(results, "ramp_complete_month") <- ramp_complete_month(sim_result)
+  attr(results, "x_end_month")         <- analysis_end_month(sim_result)
   results
 }
 
@@ -281,7 +261,7 @@ compute_effective_hours_over_time <- function(sim_result, data) {
 plot_hours_over_time <- function(eff_hrs, out_dir = ".") {
 
   subtitle <- scenario_subtitle(attr(eff_hrs, "run_label"), attr(eff_hrs, "strategy"))
-  x_max    <- attr(eff_hrs, "ramp_complete_month") %||% max(eff_hrs$month)
+  x_max    <- attr(eff_hrs, "x_end_month") %||% max(eff_hrs$month)
 
   make_plot <- function(data_long, y_label, file_suffix) {
 
@@ -320,12 +300,12 @@ plot_hours_over_time <- function(eff_hrs, out_dir = ".") {
       theme_chart()
 
     fname <- file.path(out_dir, paste0("effective_hours_", file_suffix, ".png"))
-    ggsave(fname, p, width = 10, height = 6, dpi = 150)
+    ggsave(fname, p, width = 10, height = 6, dpi = FIG_DPI)
     message("Saved: ", fname)
     fname
     
     fname <- file.path(out_dir, paste0("effective_hours_", file_suffix, ".pdf"))
-    ggsave(fname, p, width = 10, height = 6, dpi = 150)
+    ggsave(fname, p, width = 10, height = 6, dpi = FIG_DPI)
     message("Saved: ", fname)
     fname
   }
@@ -343,7 +323,7 @@ plot_hours_over_time <- function(eff_hrs, out_dir = ".") {
     ),
     type = factor(type, levels = c("Manual", "Tool-assisted")))
   
-  # Realised hr/t (unchanged -- FTE is not a meaningful unit per tonne)
+  # Realised hr/t, in hours (FTE is not a meaningful unit per tonne)
   long_hpt <- eff_hrs %>%
     select(month, output_form,
            realised_powered_hr_per_t, realised_manual_hr_per_t) %>%
